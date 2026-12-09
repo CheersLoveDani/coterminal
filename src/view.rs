@@ -1,4 +1,4 @@
-use crate::session::{Entry, Img, Session, SubStep, ToolResult};
+use crate::session::{Entry, Img, Session, Status, SubStep, ToolResult};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Ui, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::Value;
@@ -19,7 +19,7 @@ pub enum ImageRef {
 pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool) {
     ui.spacing_mut().item_spacing.y = 8.0;
     for (i, entry) in session.entries.iter().enumerate() {
-        ui.push_id(i, |ui| entry_ui(ui, entry, md, lightbox, verbose));
+        ui.push_id(i, |ui| entry_ui(ui, entry, md, lightbox, verbose, session));
     }
     if !session.live_text.is_empty() {
         bullet_row(ui, Color32::WHITE, |ui| {
@@ -28,7 +28,8 @@ pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, ligh
     }
 }
 
-fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool) {
+fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool, session: &Session) {
+    let cwd = session.cwd.as_path();
     match entry {
         Entry::User { text, images } => {
             Frame::new()
@@ -49,7 +50,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Text { text, files } => {
             bullet_row(ui, Color32::WHITE, |ui| {
-                CommonMarkViewer::new().show(ui, md, &autolink(text));
+                CommonMarkViewer::new().show(ui, md, &linkify(text, cwd));
                 if !files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for (path, img) in files {
@@ -68,7 +69,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
                 });
         }
         Entry::Tool { id, name, input, result, children } => {
-            tool_ui(ui, id, name, input, result.as_ref(), children, md, lightbox, verbose)
+            tool_ui(ui, id, name, input, result.as_ref(), children, md, lightbox, verbose, session)
         }
         Entry::Bash { command, output } => {
             gutter_row(
@@ -83,7 +84,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
             );
         }
         Entry::Info(t) => {
-            ui.label(RichText::new(t).color(DIM).small());
+            ui.label(RichText::new(t).italics().color(DIM).small());
         }
         Entry::Error(t) => {
             ui.label(RichText::new(t).color(RED).monospace().small());
@@ -163,7 +164,10 @@ fn tool_ui(
     md: &mut CommonMarkCache,
     lightbox: &mut Option<ImageRef>,
     verbose: bool,
+    session: &Session,
 ) {
+    let started = session.tool_started.get(id).filter(|_| result.is_none() && session.status == Status::Busy);
+    let waiting = started.is_some() && session.pending.iter().any(|p| p.tool_use_id.as_deref() == Some(id));
     let color = match result {
         None => ACCENT,
         Some(r) if r.is_error => RED,
@@ -175,7 +179,37 @@ fn tool_ui(
         return todo_ui(ui, input, color);
     }
     let arrow = if open { "▾" } else { "▸" };
-    let header = RichText::new(format!("{name}({}) {arrow}", tool_summary(name, input))).strong().monospace();
+    let mut header = egui::text::LayoutJob::default();
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size;
+    header.append(name, 0.0, egui::TextFormat::simple(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
+    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, egui::TextFormat::simple(egui::FontId::monospace(size), Color32::from_gray(0xcc)));
+    let small = egui::FontId::monospace(size * 0.85);
+    let mut extras: Vec<String> = Vec::new();
+    if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        extras.push("in background".into());
+    }
+    if let Some(ms) = input.get("timeout").and_then(Value::as_u64) {
+        extras.push(format!("timeout {}", fmt_secs(ms / 1000)));
+    }
+    if let Some(t) = started {
+        let state = if waiting { "waiting for permission" } else { "running" };
+        let mut line = format!("  {state} {}", fmt_secs(t.elapsed().as_secs()));
+        for e in &extras {
+            line.push_str(" · ");
+            line.push_str(e);
+        }
+        if !children.is_empty() {
+            line.push_str(&format!(" · {} tool uses", children.len()));
+        }
+        header.append(&line, 0.0, egui::TextFormat::simple(small, ACCENT));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    } else if let Some(d) = session.tool_took.get(id).filter(|d| d.as_secs_f32() >= 1.0) {
+        let mut line = format!("  {}", fmt_secs(d.as_secs()));
+        if !children.is_empty() {
+            line.push_str(&format!(" · {} tool uses", children.len()));
+        }
+        header.append(&line, 0.0, egui::TextFormat::simple(small, DIM));
+    }
     bullet_row(ui, color, |ui| {
         let r = ui.add(egui::Label::new(header).truncate().sense(Sense::click()));
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -213,7 +247,7 @@ fn tool_ui(
             let body = if verbose { clip(&r.text, 60_000) } else { clip(&preview, 600) };
             ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
             for url in find_urls(&r.text).into_iter().take(4) {
-                ui.hyperlink(url);
+                ctrl_link(ui, &url, &url);
             }
             if !verbose && (lines.len() > 4 || r.text.len() > 600) {
                 egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(DIM))
@@ -263,41 +297,114 @@ pub fn find_urls(text: &str) -> Vec<String> {
     out
 }
 
-fn autolink(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
+pub fn ctrl_link(ui: &mut Ui, text: &str, target: &str) {
+    let color = ui.visuals().hyperlink_color;
+    let ctrl = ui.input(|i| i.modifiers.ctrl);
+    let r = ui
+        .add(egui::Label::new(RichText::new(text).color(color).underline()).sense(Sense::click()))
+        .on_hover_cursor(if ctrl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+        .on_hover_text(format!("{}\nCtrl+click to open", target.strip_prefix("file:///").unwrap_or(target)));
+    if r.clicked() && ctrl {
+        open_target(ui.ctx(), target);
+    }
+}
+
+fn resolve_target(s: &str, cwd: &std::path::Path) -> Option<String> {
+    let s = s.trim();
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return (!s.contains(char::is_whitespace)).then(|| s.to_string());
+    }
+    if s.is_empty() || s.contains('\n') || s.contains('*') || s.len() > 400 {
+        return None;
+    }
+    let mut p = s;
+    for _ in 0..2 {
+        if let Some((head, tail)) = p.rsplit_once(':') {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                p = head;
+            }
+        }
+    }
+    let b = p.as_bytes();
+    let absolute = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let relative = !absolute && (p.contains('/') || p.contains('\\') || p.rsplit_once('.').is_some_and(|(n, e)| !n.is_empty() && (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric())));
+    if !absolute && !relative {
+        return None;
+    }
+    let path = if absolute { std::path::PathBuf::from(p) } else { cwd.join(p) };
+    if !path.exists() {
+        return None;
+    }
+    let full = path.to_string_lossy().replace('\\', "/");
+    if full.contains(['<', '>']) {
+        return None;
+    }
+    Some(format!("file:///{full}"))
+}
+
+fn linkify(text: &str, cwd: &std::path::Path) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
     let mut fenced = false;
     for line in text.split_inclusive('\n') {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
         }
-        if fenced || !line.contains("http") {
+        if fenced {
             out.push_str(line);
             continue;
         }
-        let mut in_code = false;
-        let mut prev = ' ';
-        let mut i = 0;
         let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut prev = ' ';
+        let mut bracket = 0i32;
         while i < line.len() {
             let c = line[i..].chars().next().unwrap();
-            if c == '`' {
-                in_code = !in_code;
+            if c == '[' {
+                bracket += 1;
+            } else if c == ']' {
+                bracket = (bracket - 1).max(0);
             }
-            let starts = !in_code
-                && (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
-                && !matches!(prev, '(' | '<' | '[' | '"' | '\'' | '/');
-            if starts {
+            if c == '`' && bracket == 0 && prev != ']' {
+                let ticks = line[i..].chars().take_while(|&t| t == '`').count();
+                let fence = "`".repeat(ticks);
+                if let Some(close) = line[i + ticks..].find(&fence) {
+                    let inner = &line[i + ticks..i + ticks + close];
+                    let span = &line[i..i + ticks + close + ticks];
+                    match resolve_target(inner, cwd) {
+                        Some(url) => {
+                            out.push('[');
+                            out.push_str(span);
+                            out.push_str("](<");
+                            out.push_str(&url);
+                            out.push_str(">)");
+                        }
+                        None => out.push_str(span),
+                    }
+                    i += span.len();
+                    prev = '`';
+                    continue;
+                }
+            }
+            let at_word = matches!(prev, ' ' | '\t' | '\n' | '*' | '_') || i == 0;
+            let is_url = line[i..].starts_with("https://") || line[i..].starts_with("http://");
+            let is_path = bytes.len() > i + 2 && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && matches!(bytes[i + 2], b'\\' | b'/');
+            if bracket == 0 && at_word && (is_url || is_path) {
                 let mut end = i;
-                while end < line.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b')' | b'>' | b'`' | b'"' | b']') {
+                while end < line.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b')' | b'>' | b'`' | b'"' | b']' | b'\'' | b',' | b'*') {
                     end += 1;
                 }
-                let url = line[i..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-                out.push('<');
-                out.push_str(url);
-                out.push('>');
-                i += url.len();
-                prev = '>';
-                continue;
+                let raw = line[i..end].trim_end_matches(['.', ';', '!', '?', ':']);
+                if let Some(url) = resolve_target(raw, cwd) {
+                    let label = raw.replace('\\', "\\\\").replace('_', "\\_");
+                    out.push('[');
+                    out.push_str(&label);
+                    out.push_str("](<");
+                    out.push_str(&url);
+                    out.push_str(">)");
+                    i += raw.len();
+                    prev = 'x';
+                    continue;
+                }
             }
             out.push(c);
             prev = c;
@@ -395,5 +502,22 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
     });
     if resp.inner || resp.should_close() {
         *lightbox = None;
+    }
+}
+
+pub fn open_target(ctx: &egui::Context, target: &str) {
+    match target.strip_prefix("file:///") {
+        Some(path) => {
+            let _ = std::process::Command::new("explorer.exe").arg(path.replace('/', "\\")).spawn();
+        }
+        None => ctx.open_url(egui::OpenUrl::new_tab(target)),
+    }
+}
+
+pub fn fmt_secs(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, (secs % 3600) / 60),
     }
 }

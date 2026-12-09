@@ -95,6 +95,7 @@ pub struct PermissionRequest {
     pub tool_name: String,
     pub input: Value,
     pub suggestions: Value,
+    pub tool_use_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +139,10 @@ pub struct Session {
     tx: Sender<Incoming>,
     ctx: egui::Context,
     tool_index: HashMap<String, usize>,
+    pub tool_started: HashMap<String, Instant>,
+    pub background: Vec<(String, std::time::SystemTime)>,
+    pub hooks: Vec<(String, String)>,
+    pub tool_took: HashMap<String, std::time::Duration>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Receiver<Incoming>,
@@ -178,6 +183,10 @@ impl Session {
             tx: tx.clone(),
             ctx: ctx.clone(),
             tool_index: HashMap::new(),
+            tool_started: HashMap::new(),
+            background: Vec::new(),
+            hooks: Vec::new(),
+            tool_took: HashMap::new(),
             child: None,
             stdin: None,
             rx,
@@ -252,7 +261,7 @@ impl Session {
                 }
                 match v.get("type").and_then(Value::as_str) {
                     Some("user") => self.on_user(&v, true),
-                    Some("assistant") => self.on_assistant(&v),
+                    Some("assistant") => self.on_assistant(&v, true),
                     _ => {}
                 }
             }
@@ -360,6 +369,30 @@ impl Session {
                     Some("session_title_changed") => {
                         self.title = v.get("title").and_then(Value::as_str).map(str::to_string);
                     }
+                    Some("background_tasks_changed") => {
+                        self.background = v
+                            .get("tasks")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .map(|t| {
+                                        let desc = t.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
+                                        let ms = t.get("start_time").and_then(Value::as_u64).unwrap_or(0);
+                                        (desc, std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    Some("hook_started") => {
+                        let id = v.get("hook_id").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let name = v.get("hook_name").and_then(Value::as_str).unwrap_or("hook").to_string();
+                        self.hooks.push((id, name));
+                    }
+                    Some("hook_response") => {
+                        let id = v.get("hook_id").and_then(Value::as_str).unwrap_or_default();
+                        self.hooks.retain(|(h, _)| h != id);
+                    }
                     Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
                     Some("task_notification") | Some("task_started") => {
                         let text = ["summary", "description", "message"]
@@ -376,7 +409,7 @@ impl Session {
             Some("stream_event") => self.on_stream_event(&v["event"]),
             Some("assistant") => {
                 self.live_text.clear();
-                self.on_assistant(&v);
+                self.on_assistant(&v, false);
             }
             Some("user") => self.on_user(&v, false),
             Some("result") => {
@@ -421,7 +454,7 @@ impl Session {
         }
     }
 
-    fn on_assistant(&mut self, v: &Value) {
+    fn on_assistant(&mut self, v: &Value, from_history: bool) {
         let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { return };
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {
@@ -448,6 +481,9 @@ impl Session {
                 Some("tool_use") | Some("server_tool_use") => {
                     let id = b.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
                     self.tool_index.insert(id.clone(), self.entries.len());
+                    if !from_history {
+                        self.tool_started.insert(id.clone(), Instant::now());
+                    }
                     self.entries.push(Entry::Tool {
                         id,
                         name: b.get("name").and_then(Value::as_str).unwrap_or("tool").to_string(),
@@ -484,7 +520,12 @@ impl Session {
                     let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
                     let result = parse_tool_result(b);
                     match self.tool_index.get(id).and_then(|&i| self.entries.get_mut(i)) {
-                        Some(Entry::Tool { result: slot, .. }) => *slot = Some(result),
+                        Some(Entry::Tool { result: slot, .. }) => {
+                            *slot = Some(result);
+                            if let Some(t) = self.tool_started.get(id) {
+                                self.tool_took.insert(id.to_string(), t.elapsed());
+                            }
+                        }
                         _ => self.entries.push(Entry::Info(result.text)),
                     }
                 }
@@ -666,6 +707,7 @@ impl Session {
                 tool_name: req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string(),
                 input: req.get("input").cloned().unwrap_or(Value::Null),
                 suggestions: req.get("permission_suggestions").cloned().unwrap_or(Value::Null),
+                tool_use_id: req.get("tool_use_id").and_then(Value::as_str).map(str::to_string),
             });
             self.unseen = true;
             return;

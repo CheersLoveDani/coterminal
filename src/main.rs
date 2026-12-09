@@ -70,6 +70,15 @@ fn setup_style(ctx: &egui::Context) {
     if emoji {
         monos.push("emoji".into());
     }
+    fonts.font_data.insert("bold".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Bold.ttf"))));
+    let mut bold = vec!["bold".to_string()];
+    if sym {
+        bold.push("sym".into());
+    }
+    if emoji {
+        bold.push("emoji".into());
+    }
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
 
     let mut visuals = egui::Visuals::dark();

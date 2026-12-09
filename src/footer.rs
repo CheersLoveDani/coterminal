@@ -462,26 +462,57 @@ fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) {
 
 fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
     let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
-    let show = session.status != Status::Idle || mode.is_some() || inp.verbose;
+    let show = session.status != Status::Idle || mode.is_some() || inp.verbose || !session.background.is_empty() || !session.hooks.is_empty();
     if !show {
         return;
     }
     ui.horizontal(|ui| {
         match session.status {
             Status::Busy => {
-                ui.add(egui::Spinner::new().size(11.0).color(ACCENT));
+                let t = ui.input(|i| i.time);
+                let glyphs = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+                let glyph = glyphs[((t * 8.0) as usize) % glyphs.len()];
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
                 let secs = session.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 let tokens = if session.out_tokens >= 1000 {
                     format!("{:.1}k", session.out_tokens as f64 / 1000.0)
                 } else {
                     session.out_tokens.to_string()
                 };
-                let queued = if session.queued > 0 { format!(" · {} queued", session.queued) } else { String::new() };
-                let verb = match session.activity.as_deref() {
-                    Some("compacting") => "Compacting conversation…",
-                    _ => "Working…",
+                let running: Vec<(&str, u64)> = session
+                    .entries
+                    .iter()
+                    .filter_map(|e| match e {
+                        crate::session::Entry::Tool { id, name, result: None, .. } => {
+                            session.tool_started.get(id).map(|t| (name.as_str(), t.elapsed().as_secs()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let verb = if session.activity.as_deref() == Some("compacting") {
+                    "Compacting conversation…".to_string()
+                } else if let Some((_, hook)) = session.hooks.last() {
+                    format!("Running {hook} hook…")
+                } else if !session.pending.is_empty() {
+                    "Waiting for your answer…".to_string()
+                } else if running.len() == 1 {
+                    format!("Running {}… {}", running[0].0, crate::view::fmt_secs(running[0].1))
+                } else if running.len() > 1 {
+                    format!("Running {} tools…", running.len())
+                } else {
+                    const VERBS: [&str; 12] = [
+                        "Thinking", "Pondering", "Cerebrating", "Germinating", "Crunching", "Brewing", "Mulling", "Noodling", "Percolating",
+                        "Ruminating", "Tinkering", "Synthesizing",
+                    ];
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    session.busy_since.hash(&mut h);
+                    let k = h.finish() as usize % VERBS.len();
+                    format!("{}…", VERBS[k])
                 };
-                ui.label(RichText::new(format!("{verb} ({secs}s · ↓ {tokens} tokens{queued} · esc to interrupt)")).small().color(ACCENT));
+                let queued = if session.queued > 0 { format!(" · {} queued", session.queued) } else { String::new() };
+                ui.label(RichText::new(format!("{glyph} {verb}")).color(ACCENT));
+                ui.label(RichText::new(format!("({} · ↓ {tokens} tokens{queued} · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
             }
             Status::Starting => {
                 ui.label(RichText::new("starting…").small().color(DIM));
@@ -490,6 +521,19 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
                 ui.label(RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(RED));
             }
             Status::Idle => {}
+        }
+        if session.status != Status::Busy {
+            if let Some((_, hook)) = session.hooks.last() {
+                ui.label(RichText::new(format!("running {hook} hook…")).small().color(DIM));
+            }
+        }
+        if !session.background.is_empty() {
+            let (desc, start) = &session.background[0];
+            let secs = start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
+            ui.label(RichText::new(format!("⧉ {desc} · {}{more}", crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff)))
+                .on_hover_text(session.background.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join("\n"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         if let Some((label, color)) = mode {
             ui.label(RichText::new(label).small().color(color));
