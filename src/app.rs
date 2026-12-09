@@ -771,7 +771,7 @@ impl App {
             let body = inner;
             let resp = ui.interact(body, ui.scope_id().with("start"), Sense::click());
             let hover = resp.hovered();
-            if hover {
+            if hover && pane.inp.resume_sel == 0 {
                 ui.painter().rect_filled(rect.shrink(1.0), 4, Color32::from_rgb(0x17, 0x1b, 0x22));
             }
             ui.painter().text(
@@ -781,7 +781,8 @@ impl App {
                 FontId::monospace(12.0),
                 DIM,
             );
-            let cta_color = if hover { view::ACCENT } else { Color32::from_gray(0xbb) };
+            let sel_now = pane.inp.resume_sel;
+            let cta_color = if hover && sel_now == 0 || focused && sel_now == 0 { view::ACCENT } else { Color32::from_gray(0xbb) };
             let cta_y = body.top() + (body.height() * 0.22).clamp(40.0, 140.0);
             ui.painter().text(
                 pos2(body.center().x, cta_y),
@@ -793,7 +794,7 @@ impl App {
             ui.painter().text(
                 pos2(body.center().x, cta_y + 24.0),
                 Align2::CENTER_CENTER,
-                "or press Enter · pick a conversation below to continue it",
+                "or press Enter · ↑↓ to pick a conversation below, Enter to continue it",
                 FontId::monospace(12.0),
                 DIM,
             );
@@ -805,6 +806,7 @@ impl App {
             if list_rect.height() > 40.0 {
                 ui.painter().text(list_rect.left_top(), Align2::LEFT_TOP, "Recent conversations in this folder", FontId::monospace(12.5), Color32::from_gray(0xaa));
                 let mut y = list_rect.top() + 22.0;
+                let mut row_ids: Vec<String> = Vec::new();
                 let mut items: Vec<crate::session::PastSession> = recent.unwrap_or_default();
                 if let Some(last) = pane.saved_id.as_deref() {
                     if let Some(pos) = items.iter().position(|s| s.id == last) {
@@ -818,7 +820,12 @@ impl App {
                     }
                     let row = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), 34.0));
                     let r = ui.interact(row, ui.scope_id().with(("recent", &s.id)), Sense::click());
-                    if r.hovered() {
+                    row_ids.push(s.id.clone());
+                    let k = row_ids.len();
+                    if r.hovered() && footer::mouse_moved(&ui) {
+                        pane.inp.resume_sel = k;
+                    }
+                    if pane.inp.resume_sel == k {
                         ui.painter().rect_filled(row, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
                     }
                     let last_here = pane.saved_id.as_deref() == Some(s.id.as_str());
@@ -838,11 +845,41 @@ impl App {
                     }
                     y += 36.0;
                 }
+                if focused && settings_closed {
+                    let n = row_ids.len();
+                    let (up, down, enter) = ui.input_mut(|i| {
+                        (
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                            i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                        )
+                    });
+                    if down {
+                        pane.inp.resume_sel = (pane.inp.resume_sel + 1).min(n);
+                    }
+                    if up {
+                        pane.inp.resume_sel = pane.inp.resume_sel.saturating_sub(1);
+                    }
+                    if enter {
+                        let k = pane.inp.resume_sel;
+                        pane.inp.resume_sel = 0;
+                        if k == 0 || k > n {
+                            return Some(PaneAction::Start { resume: false });
+                        }
+                        chosen = Some(row_ids[k - 1].clone());
+                    }
+                }
             }
             if let Some(id) = chosen {
                 return Some(PaneAction::ResumeId(id));
             }
             let enter = focused && settings_closed && ui.input(|inp| inp.key_pressed(Key::Enter));
+            if resp.hovered() && footer::mouse_moved(&ui) {
+                let over_row = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y > list_top + 20.0);
+                if !over_row {
+                    pane.inp.resume_sel = 0;
+                }
+            }
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }

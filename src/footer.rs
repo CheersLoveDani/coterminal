@@ -286,7 +286,13 @@ fn body(
     }
 
     if !sugg.is_empty() {
-        suggestion_popup(ui, &sugg, inp.popup_sel);
+        if let Some((k, clicked)) = suggestion_popup(ui, &sugg, inp.popup_sel) {
+            inp.popup_sel = k;
+            if clicked {
+                replace_last_token(&mut inp.text, &sugg[k].completion());
+                *focus_request = true;
+            }
+        }
     }
 
     if !attachments.is_empty() {
@@ -441,7 +447,8 @@ fn replace_last_token(text: &mut String, completion: &str) {
     text.push_str(completion);
 }
 
-fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) {
+fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) -> Option<(usize, bool)> {
+    let mut out = None;
     Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(4)).corner_radius(4).show(ui, |ui| {
         ui.set_width(ui.available_width());
         for (k, s) in sugg.iter().enumerate() {
@@ -455,9 +462,19 @@ fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) {
                 }
                 Suggestion::File(p) => format!("+ {p}"),
             };
-            ui.add(egui::Label::new(RichText::new(line).monospace().small().color(color)).truncate());
+            let r = ui.add(egui::Label::new(RichText::new(line).monospace().small().color(color)).truncate().sense(Sense::click()));
+            if r.clicked() {
+                out = Some((k, true));
+            } else if r.hovered() && mouse_moved(ui) && !active {
+                out = Some((k, false));
+            }
         }
     });
+    out
+}
+
+pub fn mouse_moved(ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
 }
 
 fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
@@ -626,7 +643,7 @@ fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                 let row_h = 20.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
                 let resp = ui.interact(rect, ui.make_persistent_id(("model_row", k)), Sense::click());
-                if resp.hovered() {
+                if resp.hovered() && mouse_moved(ui) {
                     sel = k;
                 }
                 if k == sel {
@@ -747,7 +764,7 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
             for (k, s) in shown.iter().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 let resp = ui.interact(rect, ui.make_persistent_id(("resume_row", &s.id)), Sense::click());
-                if resp.hovered() {
+                if resp.hovered() && mouse_moved(ui) {
                     sel = k;
                 }
                 if k == sel {
@@ -793,6 +810,9 @@ fn option_row(ui: &mut Ui, n: usize, selected: bool, label: &str, desc: &str) ->
     let arrow = if selected { "❯" } else { " " };
     let color = if selected { Color32::from_rgb(0xb1, 0xb9, 0xf9) } else { Color32::from_gray(0xcc) };
     let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {n}. {label}")).monospace().color(color)).sense(Sense::click()));
+    if r.hovered() && mouse_moved(ui) && !selected {
+        ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("card_hover"), n - 1));
+    }
     if !desc.is_empty() {
         ui.label(RichText::new(format!("     {desc}")).small().color(DIM));
     }
@@ -898,6 +918,9 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
             text_box(ui, &mut inp.card_text, "tell Claude what to do instead (Enter to send)", text_id);
         }
     });
+    if let Some(h) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::NULL.with("card_hover"))) {
+        inp.card_sel = h;
+    }
     if keys.up {
         inp.card_sel = inp.card_sel.saturating_sub(1);
     }
@@ -948,6 +971,9 @@ fn plan_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
             text_box(ui, &mut inp.card_text, "tell Claude what to change", text_id);
         }
     });
+    if let Some(h) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::NULL.with("card_hover"))) {
+        inp.card_sel = h;
+    }
     if keys.up {
         inp.card_sel = inp.card_sel.saturating_sub(1);
     }
@@ -1041,6 +1067,9 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         let hint = if multi { "space/click to toggle · enter to continue · esc to cancel" } else { "enter to select · esc to cancel" };
         ui.label(RichText::new(hint).small().color(DIM));
     });
+    if let Some(h) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::NULL.with("card_hover"))) {
+        inp.card_sel = h;
+    }
     if keys.up {
         inp.card_sel = inp.card_sel.saturating_sub(1);
     }
