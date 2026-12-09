@@ -1,0 +1,799 @@
+use crate::session::{Img, PermissionRequest, Session, Status};
+use crate::view::{self, ACCENT, BASH, DIM, RED};
+use egui::{Color32, Frame, Key, Margin, Modifiers, RichText, Sense, Ui, vec2};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use serde_json::{Value, json};
+use std::path::Path;
+
+pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
+const LOCAL_COMMANDS: [(&str, &str); 6] = [
+    ("clear", "Start a fresh conversation in this pane"),
+    ("model", "Switch model (Alt+P)"),
+    ("resume", "Restart this pane on its last session"),
+    ("exit", "End this Claude"),
+    ("verbose", "Toggle full tool output (Ctrl+O)"),
+    ("help", "Show keyboard shortcuts"),
+];
+
+#[derive(Default)]
+pub struct InputState {
+    pub text: String,
+    pub history: Vec<String>,
+    pub hist_pos: Option<usize>,
+    pub popup_sel: usize,
+    pub popup_dismissed_for: Option<String>,
+    pub verbose: bool,
+    pub model_picker: bool,
+    pub help: bool,
+    pub files: Option<Vec<String>>,
+    pub card_sel: usize,
+    pub card_text: String,
+    pub q_index: usize,
+    pub q_answers: Vec<Vec<usize>>,
+    pub q_other: Vec<String>,
+}
+
+pub enum FooterAction {
+    Clear,
+    Resume,
+    Stop,
+}
+
+pub fn mode_label(mode: &str) -> Option<(&'static str, Color32)> {
+    match mode {
+        "acceptEdits" => Some(("⏵⏵ accept edits on", Color32::from_rgb(0xaf, 0x87, 0xff))),
+        "plan" => Some(("⏸ plan mode on", Color32::from_rgb(0x48, 0x96, 0x8c))),
+        "auto" => Some(("⏵⏵ auto mode on", Color32::from_rgb(0xe5, 0xc0, 0x7b))),
+        "bypassPermissions" => Some(("⏵⏵ bypass permissions on", Color32::from_rgb(0xff, 0x6b, 0x80))),
+        _ => None,
+    }
+}
+
+pub fn cycle_mode(session: &mut Session) {
+    let i = MODES.iter().position(|m| *m == session.permission_mode).unwrap_or(0);
+    let next = MODES[(i + 1) % MODES.len()];
+    session.set_permission_mode(next);
+}
+
+enum Suggestion {
+    Command { name: String, hint: String, description: String },
+    File(String),
+}
+
+impl Suggestion {
+    fn completion(&self) -> String {
+        match self {
+            Suggestion::Command { name, .. } => format!("/{name} "),
+            Suggestion::File(p) => format!("@{p} "),
+        }
+    }
+}
+
+fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
+    let text = inp.text.as_str();
+    if let Some(query) = text.strip_prefix('/') {
+        if query.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let q = query.to_lowercase();
+        let mut out: Vec<Suggestion> = LOCAL_COMMANDS
+            .iter()
+            .map(|(n, d)| Suggestion::Command { name: n.to_string(), hint: String::new(), description: d.to_string() })
+            .chain(session.commands.iter().filter(|c| !LOCAL_COMMANDS.iter().any(|(n, _)| *n == c.name)).map(|c| {
+                Suggestion::Command { name: c.name.clone(), hint: c.hint.clone(), description: c.description.clone() }
+            }))
+            .filter(|s| matches!(s, Suggestion::Command { name, .. } if name.to_lowercase().contains(&q)))
+            .collect();
+        out.sort_by_key(|s| match s {
+            Suggestion::Command { name, .. } => !name.to_lowercase().starts_with(&q),
+            _ => true,
+        });
+        out.truncate(8);
+        return out;
+    }
+    let token = text.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let Some(query) = token.strip_prefix('@') else { return Vec::new() };
+    let files = inp.files.get_or_insert_with(|| list_files(&session.cwd));
+    let q = query.to_lowercase().replace('\\', "/");
+    let mut hits: Vec<(bool, &String)> = files
+        .iter()
+        .filter(|f| f.to_lowercase().contains(&q))
+        .map(|f| (!f.rsplit('/').next().unwrap_or(f).to_lowercase().contains(&q), f))
+        .take(400)
+        .collect();
+    hits.sort_by_key(|(name_miss, f)| (*name_miss, f.len()));
+    hits.into_iter().take(8).map(|(_, f)| Suggestion::File(f.clone())).collect()
+}
+
+fn list_files(cwd: &Path) -> Vec<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["ls-files", "--cached", "--others", "--exclude-standard"]).current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).lines().take(200_000).map(str::to_string).collect();
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![cwd.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "Binaries" | "Intermediate" | "Saved" | "DerivedDataCache") {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(cwd) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            if out.len() > 50_000 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+pub struct FooterCtx<'a> {
+    pub inp: &'a mut InputState,
+    pub attachments: &'a mut Vec<(Img, &'static str)>,
+    pub session: &'a mut Session,
+    pub md: &'a mut CommonMarkCache,
+    pub focused: bool,
+    pub focus_request: &'a mut bool,
+    pub input_id: egui::Id,
+}
+
+pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
+    let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
+    let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
+    if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if session.status == Status::Busy {
+            session.interrupt();
+        } else if inp.help || inp.model_picker {
+            inp.help = false;
+            inp.model_picker = false;
+        } else {
+            inp.text.clear();
+        }
+    }
+    status_line(ui, session, inp);
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body(
+    ui: &mut Ui,
+    inp: &mut InputState,
+    attachments: &mut Vec<(Img, &'static str)>,
+    session: &mut Session,
+    md: &mut CommonMarkCache,
+    focused: bool,
+    focus_request: &mut bool,
+    input_id: egui::Id,
+) -> Option<FooterAction> {
+    let mut action = None;
+
+    if !session.pending.is_empty() {
+        permission_card(ui, inp, session, md, focused);
+        return None;
+    }
+
+    if inp.model_picker {
+        model_picker(ui, inp, session);
+    }
+    if inp.help {
+        help_panel(ui);
+    }
+
+    let has_focus = ui.memory(|m| m.has_focus(input_id));
+    let sugg = if has_focus && inp.popup_dismissed_for.as_deref() != Some(inp.text.as_str()) {
+        suggestions(inp, session)
+    } else {
+        Vec::new()
+    };
+    if inp.popup_sel >= sugg.len() {
+        inp.popup_sel = 0;
+    }
+
+    let mut submit = false;
+    if has_focus {
+        ui.input_mut(|i| {
+            if !sugg.is_empty() {
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    inp.popup_sel = (inp.popup_sel + 1) % sugg.len();
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    inp.popup_sel = (inp.popup_sel + sugg.len() - 1) % sugg.len();
+                }
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    inp.popup_dismissed_for = Some(inp.text.clone());
+                }
+                let tab = i.consume_key(Modifiers::NONE, Key::Tab);
+                let enter = i.key_pressed(Key::Enter) && !i.modifiers.shift;
+                if let Some(s) = sugg.get(inp.popup_sel) {
+                    let completion = s.completion();
+                    let exact = inp.text.trim_end() == completion.trim_end();
+                    if tab || (enter && !exact) {
+                        i.consume_key(Modifiers::NONE, Key::Enter);
+                        replace_last_token(&mut inp.text, &completion);
+                    }
+                }
+            } else if !inp.text.contains('\n') {
+                let up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                let down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                if up && !inp.history.is_empty() {
+                    let pos = inp.hist_pos.map(|p| p.saturating_sub(1)).unwrap_or(inp.history.len() - 1);
+                    inp.hist_pos = Some(pos);
+                    inp.text = inp.history[pos].clone();
+                }
+                if down {
+                    if let Some(p) = inp.hist_pos {
+                        if p + 1 < inp.history.len() {
+                            inp.hist_pos = Some(p + 1);
+                            inp.text = inp.history[p + 1].clone();
+                        } else {
+                            inp.hist_pos = None;
+                            inp.text.clear();
+                        }
+                    }
+                }
+            }
+            if i.consume_key(Modifiers::CTRL, Key::J) {
+                inp.text.push('\n');
+            }
+            submit = i.consume_key(Modifiers::NONE, Key::Enter);
+        });
+    }
+
+    if !sugg.is_empty() {
+        suggestion_popup(ui, &sugg, inp.popup_sel);
+    }
+
+    if !attachments.is_empty() {
+        let mut remove = None;
+        ui.horizontal(|ui| {
+            for (k, (img, _)) in attachments.iter().enumerate() {
+                let r = ui.add(
+                    egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
+                        .fit_to_original_size(1.0)
+                        .max_size(vec2(96.0, 64.0))
+                        .corner_radius(3)
+                        .sense(Sense::click()),
+                );
+                if r.on_hover_text("Click to remove").clicked() {
+                    remove = Some(k);
+                }
+            }
+        });
+        if let Some(k) = remove {
+            attachments.remove(k);
+        }
+    }
+
+    let bash_mode = inp.text.starts_with('!');
+    let border = if bash_mode { BASH } else if focused { Color32::from_gray(0x55) } else { Color32::from_gray(0x2a) };
+    let hint = match session.status {
+        Status::Exited => "Claude has exited",
+        Status::Busy => "❯ queue a message…",
+        _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)",
+    };
+    let edit = egui::TextEdit::multiline(&mut inp.text)
+        .id(input_id)
+        .hint_text(hint)
+        .desired_rows(1)
+        .desired_width(f32::INFINITY)
+        .text_color(if bash_mode { BASH } else { Color32::from_gray(0xe8) })
+        .frame(
+            Frame::new()
+                .fill(Color32::from_gray(0x14))
+                .stroke(egui::Stroke::new(1.0, border))
+                .inner_margin(Margin::same(7))
+                .corner_radius(4),
+        )
+        .font(egui::TextStyle::Monospace);
+    egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(180.0).show(ui, |ui| {
+        ui.add(edit);
+    });
+    if focused && *focus_request {
+        ui.memory_mut(|m| m.request_focus(input_id));
+        *focus_request = false;
+    }
+
+    if inp.text == "?" && has_focus {
+        inp.help = true;
+        inp.text.clear();
+    }
+
+    if !submit || session.status == Status::Exited {
+        return action;
+    }
+    let text = inp.text.trim().to_string();
+    if text.is_empty() && attachments.is_empty() {
+        return action;
+    }
+    if !text.is_empty() {
+        inp.history.retain(|h| h != &text);
+        inp.history.push(text.clone());
+    }
+    inp.hist_pos = None;
+    inp.text.clear();
+    inp.help = false;
+
+    if let Some(cmd) = text.strip_prefix('!') {
+        session.run_bash(cmd.trim().to_string());
+        return action;
+    }
+    if let Some(rest) = text.strip_prefix('/') {
+        let (name, arg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+        match name {
+            "clear" | "new" => action = Some(FooterAction::Clear),
+            "resume" => action = Some(FooterAction::Resume),
+            "exit" | "quit" => action = Some(FooterAction::Stop),
+            "verbose" => inp.verbose = !inp.verbose,
+            "help" => inp.help = !inp.help,
+            "model" if arg.is_empty() => inp.model_picker = true,
+            "model" => session.set_model(arg),
+            _ => session.send(text, std::mem::take(attachments)),
+        }
+        return action;
+    }
+    session.send(text, std::mem::take(attachments));
+    action
+}
+
+fn replace_last_token(text: &mut String, completion: &str) {
+    if text.starts_with('/') && !text.contains(char::is_whitespace) {
+        *text = completion.to_string();
+        return;
+    }
+    let cut = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    text.truncate(cut);
+    text.push_str(completion);
+}
+
+fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) {
+    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(4)).corner_radius(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (k, s) in sugg.iter().enumerate() {
+            let active = k == sel;
+            let color = if active { Color32::from_rgb(0xb1, 0xb9, 0xf9) } else { Color32::from_gray(0xb0) };
+            let line = match s {
+                Suggestion::Command { name, hint, description } => {
+                    let hint = if hint.is_empty() { String::new() } else { format!(" {hint}") };
+                    let desc: String = description.chars().take(110).collect();
+                    format!("/{name}{hint}   {desc}")
+                }
+                Suggestion::File(p) => format!("+ {p}"),
+            };
+            ui.add(egui::Label::new(RichText::new(line).monospace().small().color(color)).truncate());
+        }
+    });
+}
+
+fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
+    let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
+    let show = session.status != Status::Idle || mode.is_some() || inp.verbose;
+    if !show {
+        return;
+    }
+    ui.horizontal(|ui| {
+        match session.status {
+            Status::Busy => {
+                ui.add(egui::Spinner::new().size(11.0).color(ACCENT));
+                let secs = session.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let tokens = if session.out_tokens >= 1000 {
+                    format!("{:.1}k", session.out_tokens as f64 / 1000.0)
+                } else {
+                    session.out_tokens.to_string()
+                };
+                let queued = if session.queued > 0 { format!(" · {} queued", session.queued) } else { String::new() };
+                ui.label(RichText::new(format!("Working… ({secs}s · ↓ {tokens} tokens{queued} · esc to interrupt)")).small().color(ACCENT));
+            }
+            Status::Starting => {
+                ui.label(RichText::new("starting…").small().color(DIM));
+            }
+            Status::Exited => {
+                ui.label(RichText::new("Claude exited · /resume to continue · /clear for a new one").small().color(RED));
+            }
+            Status::Idle => {}
+        }
+        if let Some((label, color)) = mode {
+            ui.label(RichText::new(label).small().color(color));
+            ui.label(RichText::new("(shift+tab to cycle)").small().color(DIM));
+        }
+        if inp.verbose {
+            ui.label(RichText::new("verbose (ctrl+o)").small().color(DIM));
+        }
+    });
+}
+
+fn help_panel(ui: &mut Ui) {
+    let rows = [
+        ("Enter / Shift+Enter, Ctrl+J", "send / newline"),
+        ("Esc", "interrupt Claude, deny a prompt, close a popup"),
+        ("Shift+Tab", "cycle permission mode"),
+        ("Alt+P", "switch model"),
+        ("Ctrl+O", "verbose tool output"),
+        ("Ctrl+Shift+Z", "maximise / restore pane"),
+        ("Ctrl+Tab", "next tab"),
+        ("Up / Down", "message history"),
+        ("/  @  !", "commands, file mention, shell command"),
+        ("Ctrl+V / drop", "attach image"),
+    ];
+    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new("help").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(RichText::new(k).monospace().small().color(Color32::from_rgb(0xb1, 0xb9, 0xf9)));
+                ui.label(RichText::new(v).small().color(DIM));
+                ui.end_row();
+            }
+        });
+    });
+}
+
+fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
+    let mut chosen = None;
+    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Select model  (esc to close)").strong().small());
+        if session.models.is_empty() {
+            ui.label(RichText::new("No model list yet").small().color(DIM));
+        }
+        for m in &session.models {
+            let current = session.model.as_deref() == Some(m.value.as_str());
+            let text = format!("{} {}  ·  {}", if current { "✔" } else { " " }, m.display, m.description);
+            if ui.add(egui::Label::new(RichText::new(text).monospace().small()).truncate().sense(Sense::click())).clicked() {
+                chosen = Some(m.value.clone());
+            }
+        }
+    });
+    if let Some(m) = chosen {
+        session.set_model(&m);
+        inp.model_picker = false;
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        inp.model_picker = false;
+    }
+}
+
+fn card_frame(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().color(Color32::from_rgb(0xb1, 0xb9, 0xf9)));
+            add(ui);
+        });
+}
+
+fn option_row(ui: &mut Ui, n: usize, selected: bool, label: &str, desc: &str) -> bool {
+    let arrow = if selected { "❯" } else { " " };
+    let color = if selected { Color32::from_rgb(0xb1, 0xb9, 0xf9) } else { Color32::from_gray(0xcc) };
+    let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {n}. {label}")).monospace().color(color)).sense(Sense::click()));
+    if !desc.is_empty() {
+        ui.label(RichText::new(format!("     {desc}")).small().color(DIM));
+    }
+    r.clicked()
+}
+
+struct Keys {
+    num: Option<usize>,
+    up: bool,
+    down: bool,
+    enter: bool,
+    space: bool,
+    esc: bool,
+}
+
+fn card_keys(ui: &mut Ui, enabled: bool, text_focused: bool) -> Keys {
+    let mut k = Keys { num: None, up: false, down: false, enter: false, space: false, esc: false };
+    if !enabled {
+        return k;
+    }
+    ui.input_mut(|i| {
+        k.esc = i.consume_key(Modifiers::NONE, Key::Escape);
+        k.enter = i.consume_key(Modifiers::NONE, Key::Enter);
+        if text_focused {
+            return;
+        }
+        k.up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
+        k.down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
+        k.space = i.consume_key(Modifiers::NONE, Key::Space);
+        let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (n, key) in nums.iter().enumerate() {
+            if i.consume_key(Modifiers::NONE, *key) {
+                k.num = Some(n);
+            }
+        }
+    });
+    k
+}
+
+fn permission_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut CommonMarkCache, focused: bool) {
+    let req = session.pending.front().expect("pending checked");
+    match req.tool_name.as_str() {
+        "AskUserQuestion" => question_card(ui, inp, session, focused),
+        "ExitPlanMode" => plan_card(ui, inp, session, md, focused),
+        _ => tool_card(ui, inp, session, md, focused),
+    }
+}
+
+fn text_box(ui: &mut Ui, text: &mut String, hint: &str, id: egui::Id) -> bool {
+    let r = ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .font(egui::TextStyle::Monospace),
+    );
+    r.has_focus()
+}
+
+fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut CommonMarkCache, focused: bool) {
+    let req: &PermissionRequest = session.pending.front().unwrap();
+    let can_always = req.suggestions.as_array().is_some_and(|a| !a.is_empty());
+    let options: Vec<&str> = if can_always {
+        vec!["Yes", "Yes, and don't ask again for this", "No, and tell Claude what to do differently"]
+    } else {
+        vec!["Yes", "No, and tell Claude what to do differently"]
+    };
+    let deny_idx = options.len() - 1;
+    let text_id = ui.make_persistent_id(("deny", &req.request_id));
+    let text_focused = ui.memory(|m| m.has_focus(text_id));
+    let keys = card_keys(ui, focused, text_focused);
+    let title = format!("{}({})", req.tool_name, view::tool_summary(&req.tool_name, &req.input));
+    let input = req.input.clone();
+    let tool = req.tool_name.clone();
+    let mut pick = keys.num.filter(|n| *n < options.len());
+    card_frame(ui, &title, |ui| {
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| match tool.as_str() {
+            "Bash" | "PowerShell" => {
+                CommonMarkViewer::new().show(ui, md, &format!("```\n{}\n```", input.get("command").and_then(Value::as_str).unwrap_or_default()));
+                if let Some(d) = input.get("description").and_then(Value::as_str) {
+                    ui.label(RichText::new(d).small().color(DIM));
+                }
+            }
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                let body = input
+                    .get("new_string")
+                    .or_else(|| input.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                CommonMarkViewer::new().show(ui, md, &format!("```\n{}\n```", body.chars().take(4000).collect::<String>()));
+            }
+            _ => {
+                CommonMarkViewer::new().show(ui, md, &format!("```json\n{}\n```", serde_json::to_string_pretty(&input).unwrap_or_default()));
+            }
+        });
+        ui.label(RichText::new("Do you want to proceed?").strong());
+        for (n, o) in options.iter().enumerate() {
+            if option_row(ui, n + 1, inp.card_sel == n, o, "") {
+                pick = Some(n);
+            }
+        }
+        if inp.card_sel == deny_idx {
+            text_box(ui, &mut inp.card_text, "tell Claude what to do instead (Enter to send)", text_id);
+        }
+    });
+    if keys.up {
+        inp.card_sel = inp.card_sel.saturating_sub(1);
+    }
+    if keys.down {
+        inp.card_sel = (inp.card_sel + 1).min(deny_idx);
+    }
+    if let Some(n) = pick {
+        inp.card_sel = n;
+        if n == deny_idx {
+            ui.memory_mut(|m| m.request_focus(text_id));
+            return;
+        }
+    }
+    let commit = if keys.esc { Some(deny_idx) } else if keys.enter || pick.is_some() { Some(inp.card_sel) } else { None };
+    let Some(choice) = commit else { return };
+    if choice == deny_idx {
+        let msg = if inp.card_text.trim().is_empty() {
+            "The user doesn't want to proceed with this tool use. STOP what you are doing and wait for the user to tell you how to proceed.".to_string()
+        } else {
+            format!("The user doesn't want to proceed with this tool use. They said: {}", inp.card_text.trim())
+        };
+        session.answer_permission(false, None, false, &msg);
+    } else {
+        session.answer_permission(true, None, choice == 1 && can_always, "");
+    }
+    inp.card_sel = 0;
+    inp.card_text.clear();
+}
+
+fn plan_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut CommonMarkCache, focused: bool) {
+    let req = session.pending.front().unwrap();
+    let plan = req.input.get("plan").and_then(Value::as_str).unwrap_or_default().to_string();
+    let text_id = ui.make_persistent_id(("plan", &req.request_id));
+    let text_focused = ui.memory(|m| m.has_focus(text_id));
+    let keys = card_keys(ui, focused, text_focused);
+    let options = ["Yes, and auto-accept edits", "Yes, and manually approve edits", "No, keep planning"];
+    let mut pick = keys.num.filter(|n| *n < options.len());
+    card_frame(ui, "Ready to code? Here is Claude's plan:", |ui| {
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            CommonMarkViewer::new().show(ui, md, &plan);
+        });
+        for (n, o) in options.iter().enumerate() {
+            if option_row(ui, n + 1, inp.card_sel == n, o, "") {
+                pick = Some(n);
+            }
+        }
+        if inp.card_sel == 2 {
+            text_box(ui, &mut inp.card_text, "tell Claude what to change", text_id);
+        }
+    });
+    if keys.up {
+        inp.card_sel = inp.card_sel.saturating_sub(1);
+    }
+    if keys.down {
+        inp.card_sel = (inp.card_sel + 1).min(2);
+    }
+    if pick == Some(2) {
+        inp.card_sel = 2;
+        ui.memory_mut(|m| m.request_focus(text_id));
+        return;
+    }
+    if let Some(n) = pick {
+        inp.card_sel = n;
+    }
+    let commit = if keys.esc { Some(2) } else if keys.enter || pick.is_some() { Some(inp.card_sel) } else { None };
+    let Some(choice) = commit else { return };
+    match choice {
+        0 => {
+            session.answer_permission(true, None, false, "");
+            session.set_permission_mode("acceptEdits");
+        }
+        1 => {
+            session.answer_permission(true, None, false, "");
+            session.set_permission_mode("default");
+        }
+        _ => {
+            let msg = if inp.card_text.trim().is_empty() {
+                "The user wants to keep planning.".to_string()
+            } else {
+                format!("The user wants to keep planning. Feedback: {}", inp.card_text.trim())
+            };
+            session.answer_permission(false, None, false, &msg);
+        }
+    }
+    inp.card_sel = 0;
+    inp.card_text.clear();
+}
+
+fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focused: bool) {
+    let req = session.pending.front().unwrap();
+    let questions: Vec<Value> = req.input.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+    if questions.is_empty() {
+        session.answer_permission(true, None, false, "");
+        return;
+    }
+    if inp.q_answers.len() != questions.len() {
+        inp.q_answers = vec![Vec::new(); questions.len()];
+        inp.q_other = vec![String::new(); questions.len()];
+        inp.q_index = 0;
+        inp.card_sel = 0;
+    }
+    let qi = inp.q_index.min(questions.len() - 1);
+    let q = &questions[qi];
+    let question = q.get("question").and_then(Value::as_str).unwrap_or_default().to_string();
+    let header = q.get("header").and_then(Value::as_str).unwrap_or("Question").to_string();
+    let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+    let opts: Vec<(String, String)> = q
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|o| {
+                    (
+                        o.get("label").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        o.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let other_idx = opts.len();
+    let text_id = ui.make_persistent_id(("other", &req.request_id, qi));
+    let text_focused = ui.memory(|m| m.has_focus(text_id));
+    let keys = card_keys(ui, focused, text_focused);
+    let mut pick = keys.num.filter(|n| *n <= other_idx);
+    let progress = if questions.len() > 1 { format!("  ({}/{})", qi + 1, questions.len()) } else { String::new() };
+    card_frame(ui, &format!("☐ {header}{progress}"), |ui| {
+        ui.add(egui::Label::new(RichText::new(&question).strong()).wrap());
+        for (n, (label, desc)) in opts.iter().enumerate() {
+            let mark = if multi { if inp.q_answers[qi].contains(&n) { "[✔] " } else { "[ ] " } } else { "" };
+            if option_row(ui, n + 1, inp.card_sel == n, &format!("{mark}{label}"), desc) {
+                pick = Some(n);
+            }
+        }
+        if option_row(ui, other_idx + 1, inp.card_sel == other_idx, "Type something else", "") {
+            pick = Some(other_idx);
+        }
+        if inp.card_sel == other_idx {
+            text_box(ui, &mut inp.q_other[qi], "your answer", text_id);
+        }
+        let hint = if multi { "space/click to toggle · enter to continue · esc to cancel" } else { "enter to select · esc to cancel" };
+        ui.label(RichText::new(hint).small().color(DIM));
+    });
+    if keys.up {
+        inp.card_sel = inp.card_sel.saturating_sub(1);
+    }
+    if keys.down {
+        inp.card_sel = (inp.card_sel + 1).min(other_idx);
+    }
+    if keys.esc {
+        session.answer_permission(false, None, false, "The user declined to answer the question.");
+        inp.q_answers.clear();
+        inp.card_sel = 0;
+        return;
+    }
+    if let Some(n) = pick {
+        inp.card_sel = n;
+        if n == other_idx {
+            ui.memory_mut(|m| m.request_focus(text_id));
+            return;
+        }
+        if multi {
+            let a = &mut inp.q_answers[qi];
+            if let Some(p) = a.iter().position(|x| *x == n) {
+                a.remove(p);
+            } else {
+                a.push(n);
+            }
+            return;
+        }
+        inp.q_answers[qi] = vec![n];
+    } else if keys.space && multi && inp.card_sel < other_idx {
+        let n = inp.card_sel;
+        let a = &mut inp.q_answers[qi];
+        if let Some(p) = a.iter().position(|x| *x == n) {
+            a.remove(p);
+        } else {
+            a.push(n);
+        }
+        return;
+    } else if keys.enter && !multi && inp.card_sel < other_idx {
+        inp.q_answers[qi] = vec![inp.card_sel];
+    } else if !keys.enter {
+        return;
+    }
+
+    if qi + 1 < questions.len() {
+        inp.q_index = qi + 1;
+        inp.card_sel = 0;
+        return;
+    }
+    let mut answers = serde_json::Map::new();
+    for (k, q) in questions.iter().enumerate() {
+        let question = q.get("question").and_then(Value::as_str).unwrap_or_default();
+        let labels: Vec<String> = q
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| inp.q_answers[k].iter().filter_map(|&n| a.get(n)?.get("label")?.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mut parts = labels;
+        if !inp.q_other[k].trim().is_empty() {
+            parts.push(inp.q_other[k].trim().to_string());
+        }
+        answers.insert(question.to_string(), json!(parts.join(", ")));
+    }
+    let mut input = session.pending.front().unwrap().input.clone();
+    input["answers"] = Value::Object(answers);
+    session.answer_permission(true, Some(input), false, "");
+    inp.q_answers.clear();
+    inp.card_sel = 0;
+}

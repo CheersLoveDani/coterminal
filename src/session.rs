@@ -1,6 +1,6 @@
 use base64::Engine;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -57,10 +57,37 @@ pub enum Entry {
     User { text: String, images: Vec<Img> },
     Text { text: String, files: Vec<(PathBuf, Img)> },
     Thinking(String),
-    Tool { id: String, name: String, input: Value, result: Option<ToolResult> },
+    Tool { id: String, name: String, input: Value, result: Option<ToolResult>, children: Vec<SubStep> },
+    Bash { command: String, output: String },
     Info(String),
     Error(String),
     Done { duration_ms: u64, cost: f64, turns: u64 },
+}
+
+pub struct SubStep {
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Clone)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    pub hint: String,
+}
+
+#[derive(Clone)]
+pub struct ModelInfo {
+    pub value: String,
+    pub display: String,
+    pub description: String,
+}
+
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    pub input: Value,
+    pub suggestions: Value,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +101,7 @@ pub enum Status {
 enum Incoming {
     Line(String),
     Stderr(String),
+    Bash(String, String),
     Exited,
 }
 
@@ -86,6 +114,16 @@ pub struct Session {
     pub busy_since: Option<Instant>,
     pub cwd: PathBuf,
     pub unseen: bool,
+    pub commands: Vec<CommandInfo>,
+    pub models: Vec<ModelInfo>,
+    pub agents: Vec<String>,
+    pub permission_mode: String,
+    pub pending: VecDeque<PermissionRequest>,
+    pub out_tokens: usize,
+    pub queued: usize,
+    pub bash_context: Vec<String>,
+    tx: Sender<Incoming>,
+    ctx: egui::Context,
     tool_index: HashMap<String, usize>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -110,6 +148,16 @@ impl Session {
             busy_since: None,
             cwd: cwd.to_path_buf(),
             unseen: false,
+            commands: Vec::new(),
+            models: Vec::new(),
+            agents: Vec::new(),
+            permission_mode: "default".into(),
+            pending: VecDeque::new(),
+            out_tokens: 0,
+            queued: 0,
+            bash_context: Vec::new(),
+            tx: tx.clone(),
+            ctx: ctx.clone(),
             tool_index: HashMap::new(),
             child: None,
             stdin: None,
@@ -129,6 +177,8 @@ impl Session {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
         ]);
         cmd.args(extra_args);
         if let Some(id) = resume {
@@ -161,8 +211,8 @@ impl Session {
 
         spawn_reader(stdout, tx.clone(), ctx.clone(), Incoming::Line);
         spawn_reader(stderr, tx.clone(), ctx.clone(), Incoming::Stderr);
-        let _ = tx;
         session.status = Status::Idle;
+        session.write_line(&json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}));
         session
     }
 
@@ -202,6 +252,12 @@ impl Session {
                         self.entries.push(Entry::Error(line));
                     }
                 }
+                Incoming::Bash(command, output) => {
+                    self.bash_context.push(format!(
+                        "<bash-input>{command}</bash-input>\n<bash-stdout>{output}</bash-stdout>"
+                    ));
+                    self.entries.push(Entry::Bash { command, output });
+                }
                 Incoming::Exited => {}
             }
         }
@@ -225,7 +281,13 @@ impl Session {
             }
             return;
         };
-        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        match v.get("type").and_then(Value::as_str) {
+            Some("control_request") => return self.on_control_request(&v),
+            Some("control_response") => return self.on_control_response(&v),
+            _ => {}
+        }
+        if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
+            self.on_subagent(parent, &v);
             return;
         }
         if let Some(id) = v.get("session_id").and_then(Value::as_str) {
@@ -233,8 +295,36 @@ impl Session {
         }
         match v.get("type").and_then(Value::as_str) {
             Some("system") => {
-                if v.get("subtype").and_then(Value::as_str) == Some("init") {
-                    self.model = v.get("model").and_then(Value::as_str).map(str::to_string);
+                match v.get("subtype").and_then(Value::as_str) {
+                    Some("init") => {
+                        self.model = v.get("model").and_then(Value::as_str).map(str::to_string);
+                        if let Some(m) = v.get("permissionMode").and_then(Value::as_str) {
+                            self.permission_mode = m.to_string();
+                        }
+                        if let Some(a) = v.get("agents").and_then(Value::as_array) {
+                            self.agents = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                        }
+                        if self.commands.is_empty() {
+                            if let Some(c) = v.get("slash_commands").and_then(Value::as_array) {
+                                self.commands = c
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|n| CommandInfo { name: n.to_string(), description: String::new(), hint: String::new() })
+                                    .collect();
+                            }
+                        }
+                    }
+                    Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
+                    Some("task_notification") | Some("task_started") => {
+                        let text = ["summary", "description", "message"]
+                            .iter()
+                            .find_map(|k| v.get(*k).and_then(Value::as_str))
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            self.entries.push(Entry::Info(format!("⧉ {text}")));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some("stream_event") => self.on_stream_event(&v["event"]),
@@ -245,8 +335,12 @@ impl Session {
             Some("user") => self.on_user(&v, false),
             Some("result") => {
                 self.live_text.clear();
-                self.status = Status::Idle;
-                self.busy_since = None;
+                if self.queued > 0 {
+                    self.queued -= 1;
+                } else {
+                    self.status = Status::Idle;
+                    self.busy_since = None;
+                }
                 self.unseen = true;
                 if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                     let msg = v.get("result").and_then(Value::as_str).unwrap_or("error");
@@ -268,6 +362,13 @@ impl Session {
             Some("content_block_delta") => {
                 if let Some(t) = ev.pointer("/delta/text").and_then(Value::as_str) {
                     self.live_text.push_str(t);
+                    self.out_tokens += t.len() / 4 + 1;
+                }
+                if let Some(t) = ev.pointer("/delta/thinking").and_then(Value::as_str) {
+                    self.out_tokens += t.len() / 4 + 1;
+                }
+                if let Some(t) = ev.pointer("/delta/partial_json").and_then(Value::as_str) {
+                    self.out_tokens += t.len() / 4 + 1;
                 }
             }
             _ => {}
@@ -306,6 +407,7 @@ impl Session {
                         name: b.get("name").and_then(Value::as_str).unwrap_or("tool").to_string(),
                         input: b.get("input").cloned().unwrap_or(Value::Null),
                         result: None,
+                        children: Vec::new(),
                     });
                 }
                 _ => {}
@@ -355,6 +457,10 @@ impl Session {
 
     pub fn send(&mut self, text: String, images: Vec<(Img, &'static str)>) {
         let mut content = Vec::new();
+        let context: Vec<String> = std::mem::take(&mut self.bash_context);
+        for c in &context {
+            content.push(json!({"type": "text", "text": c}));
+        }
         for (img, media) in &images {
             let data = base64::engine::general_purpose::STANDARD.encode(&img.bytes[..]);
             content.push(json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}));
@@ -368,7 +474,12 @@ impl Session {
             return;
         }
         self.entries.push(Entry::User { text, images: images.into_iter().map(|(i, _)| i).collect() });
+        if self.status == Status::Busy {
+            self.queued += 1;
+            return;
+        }
         self.status = Status::Busy;
+        self.out_tokens = 0;
         self.busy_since = Some(Instant::now());
     }
 
@@ -382,7 +493,129 @@ impl Session {
             "request": {"subtype": "interrupt"}
         });
         self.write_line(&msg);
-        self.entries.push(Entry::Info("Interrupted".into()));
+        while !self.pending.is_empty() {
+            self.answer_permission(false, None, false, "The user interrupted.");
+        }
+        self.queued = 0;
+        self.entries.push(Entry::Info("Interrupted by user".into()));
+    }
+
+    pub fn answer_permission(&mut self, allow: bool, updated_input: Option<Value>, always: bool, message: &str) {
+        let Some(req) = self.pending.pop_front() else { return };
+        let response = if allow {
+            let mut r = json!({"behavior": "allow", "updatedInput": updated_input.unwrap_or(req.input)});
+            if always && req.suggestions.is_array() {
+                r["updatedPermissions"] = req.suggestions.clone();
+            }
+            r
+        } else {
+            json!({"behavior": "deny", "message": message})
+        };
+        self.write_line(&json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": req.request_id, "response": response}
+        }));
+    }
+
+    pub fn set_permission_mode(&mut self, mode: &str) {
+        self.control(json!({"subtype": "set_permission_mode", "mode": mode}));
+        self.permission_mode = mode.to_string();
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        self.control(json!({"subtype": "set_model", "model": model}));
+        self.model = Some(model.to_string());
+        self.entries.push(Entry::Info(format!("Model set to {model}")));
+    }
+
+    fn control(&mut self, request: Value) {
+        let msg = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(), "request": request});
+        self.write_line(&msg);
+    }
+
+    pub fn run_bash(&mut self, command: String) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let cwd = self.cwd.clone();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new("pwsh");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]).current_dir(&cwd);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let output = match cmd.output() {
+                Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+                Err(e) => format!("failed to run: {e}"),
+            };
+            let _ = tx.send(Incoming::Bash(command, output.trim_end().to_string()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn on_control_request(&mut self, v: &Value) {
+        let id = v.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let req = &v["request"];
+        if req.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
+            self.pending.push_back(PermissionRequest {
+                request_id: id,
+                tool_name: req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string(),
+                input: req.get("input").cloned().unwrap_or(Value::Null),
+                suggestions: req.get("permission_suggestions").cloned().unwrap_or(Value::Null),
+            });
+            self.unseen = true;
+            return;
+        }
+        self.write_line(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {}}}));
+    }
+
+    fn on_control_response(&mut self, v: &Value) {
+        let r = &v["response"];
+        if r.get("request_id").and_then(Value::as_str) != Some("init") {
+            return;
+        }
+        let r = &r["response"];
+        if let Some(cmds) = r.get("commands").and_then(Value::as_array) {
+            self.commands = cmds
+                .iter()
+                .map(|c| CommandInfo {
+                    name: c.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    description: c.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    hint: c.get("argumentHint").and_then(Value::as_str).unwrap_or_default().to_string(),
+                })
+                .collect();
+        }
+        if let Some(models) = r.get("models").and_then(Value::as_array) {
+            self.models = models
+                .iter()
+                .map(|m| ModelInfo {
+                    value: m.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    display: m.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    description: m.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+                })
+                .collect();
+        }
+        if let Some(m) = r.get("current_permission_mode").and_then(Value::as_str) {
+            self.permission_mode = m.to_string();
+        }
+    }
+
+    fn on_subagent(&mut self, parent: &str, v: &Value) {
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let Some(&idx) = self.tool_index.get(parent) else { return };
+        let Some(Entry::Tool { children, .. }) = self.entries.get_mut(idx) else { return };
+        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { return };
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                children.push(SubStep {
+                    name: b.get("name").and_then(Value::as_str).unwrap_or("tool").to_string(),
+                    input: b.get("input").cloned().unwrap_or(Value::Null),
+                });
+            }
+        }
     }
 
     fn write_line(&mut self, v: &Value) -> bool {

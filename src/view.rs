@@ -1,4 +1,4 @@
-use crate::session::{Entry, Img, Session, ToolResult};
+use crate::session::{Entry, Img, Session, SubStep, ToolResult};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Ui, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::Value;
@@ -7,6 +7,7 @@ use std::path::Path;
 pub const ACCENT: Color32 = Color32::from_rgb(0xD9, 0x77, 0x57);
 pub const DIM: Color32 = Color32::from_gray(0x8a);
 pub const GREEN: Color32 = Color32::from_rgb(0x4e, 0xba, 0x65);
+pub const BASH: Color32 = Color32::from_rgb(0xfd, 0x5d, 0xb1);
 pub const RED: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
 const USER_BG: Color32 = Color32::from_gray(0x2a);
 const THUMB: Vec2 = Vec2::new(360.0, 260.0);
@@ -15,10 +16,10 @@ pub enum ImageRef {
     Bytes(Img),
 }
 
-pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>) {
+pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool) {
     ui.spacing_mut().item_spacing.y = 8.0;
     for (i, entry) in session.entries.iter().enumerate() {
-        ui.push_id(i, |ui| entry_ui(ui, entry, md, lightbox));
+        ui.push_id(i, |ui| entry_ui(ui, entry, md, lightbox, verbose));
     }
     if !session.live_text.is_empty() {
         bullet_row(ui, Color32::WHITE, |ui| {
@@ -27,7 +28,7 @@ pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, ligh
     }
 }
 
-fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>) {
+fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool) {
     match entry {
         Entry::User { text, images } => {
             Frame::new()
@@ -48,7 +49,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Text { text, files } => {
             bullet_row(ui, Color32::WHITE, |ui| {
-                CommonMarkViewer::new().show(ui, md, text);
+                CommonMarkViewer::new().show(ui, md, &autolink(text));
                 if !files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for (path, img) in files {
@@ -60,12 +61,27 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Thinking(t) => {
             egui::CollapsingHeader::new(RichText::new("✻ Thinking").italics().color(DIM))
+                .open(if verbose { Some(true) } else { None })
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.label(RichText::new(t).italics().color(DIM));
                 });
         }
-        Entry::Tool { id, name, input, result } => tool_ui(ui, id, name, input, result.as_ref(), md, lightbox),
+        Entry::Tool { id, name, input, result, children } => {
+            tool_ui(ui, id, name, input, result.as_ref(), children, md, lightbox, verbose)
+        }
+        Entry::Bash { command, output } => {
+            gutter_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(format!("! {command}")).monospace().color(BASH));
+                    if !output.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(clip(output, 20_000)).monospace().small().color(DIM)).wrap());
+                    }
+                },
+                |_, _| {},
+            );
+        }
         Entry::Info(t) => {
             ui.label(RichText::new(t).color(DIM).small());
         }
@@ -109,7 +125,7 @@ fn gutter_row(ui: &mut Ui, add: impl FnOnce(&mut Ui), paint: impl FnOnce(&egui::
     paint(ui.painter(), top);
 }
 
-fn tool_summary(name: &str, input: &Value) -> String {
+pub fn tool_summary(name: &str, input: &Value) -> String {
     let key = match name {
         "Bash" | "PowerShell" => "command",
         "Read" | "Write" | "Edit" | "NotebookEdit" => "file_path",
@@ -120,6 +136,9 @@ fn tool_summary(name: &str, input: &Value) -> String {
         "Skill" => "skill",
         _ => "",
     };
+    if name == "AskUserQuestion" {
+        return input.pointer("/questions/0/question").and_then(Value::as_str).unwrap_or_default().to_string();
+    }
     let value = input
         .get(key)
         .and_then(Value::as_str)
@@ -140,8 +159,10 @@ fn tool_ui(
     name: &str,
     input: &Value,
     result: Option<&ToolResult>,
+    children: &[SubStep],
     md: &mut CommonMarkCache,
     lightbox: &mut Option<ImageRef>,
+    verbose: bool,
 ) {
     let color = match result {
         None => ACCENT,
@@ -149,7 +170,10 @@ fn tool_ui(
         Some(_) => GREEN,
     };
     let open_id = ui.make_persistent_id(("tool", id));
-    let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let open = verbose || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if name == "TodoWrite" {
+        return todo_ui(ui, input, color);
+    }
     let arrow = if open { "▾" } else { "▸" };
     let header = RichText::new(format!("{name}({}) {arrow}", tool_summary(name, input))).strong().monospace();
     bullet_row(ui, color, |ui| {
@@ -159,6 +183,21 @@ fn tool_ui(
         }
         if open {
             tool_input_ui(ui, name, input, md);
+        }
+        if !children.is_empty() {
+            glyph_row(ui, "⎿", |ui| {
+                let shown = if verbose { children.len() } else { 3.min(children.len()) };
+                let skipped = children.len() - shown;
+                if skipped > 0 {
+                    ui.label(RichText::new(format!("+{skipped} more tool uses")).small().color(DIM));
+                }
+                for c in &children[children.len() - shown..] {
+                    ui.add(egui::Label::new(RichText::new(format!("{}({})", c.name, tool_summary(&c.name, &c.input))).monospace().small().color(DIM)).truncate());
+                }
+                if result.is_none() {
+                    ui.label(RichText::new(format!("{} tool uses…", children.len())).small().color(ACCENT));
+                }
+            });
         }
         let Some(r) = result else { return };
         if !r.images.is_empty() {
@@ -171,8 +210,12 @@ fn tool_ui(
         let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
         let color = if r.is_error { RED } else { DIM };
         glyph_row(ui, "⎿", |ui| {
-            ui.add(egui::Label::new(RichText::new(clip(&preview, 600)).monospace().small().color(color)).wrap());
-            if lines.len() > 4 || r.text.len() > 600 {
+            let body = if verbose { clip(&r.text, 60_000) } else { clip(&preview, 600) };
+            ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
+            for url in find_urls(&r.text).into_iter().take(4) {
+                ui.hyperlink(url);
+            }
+            if !verbose && (lines.len() > 4 || r.text.len() > 600) {
                 egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(DIM))
                     .id_salt((id, "full"))
                     .show(ui, |ui| {
@@ -183,6 +226,85 @@ fn tool_ui(
             }
         });
     });
+}
+
+fn todo_ui(ui: &mut Ui, input: &Value, color: Color32) {
+    bullet_row(ui, color, |ui| {
+        ui.label(RichText::new("Update Todos").strong().monospace());
+        let Some(todos) = input.get("todos").and_then(Value::as_array) else { return };
+        glyph_row(ui, "⎿", |ui| {
+            for t in todos {
+                let content = t.get("content").and_then(Value::as_str).unwrap_or_default();
+                let (mark, rich) = match t.get("status").and_then(Value::as_str) {
+                    Some("completed") => ("☒", RichText::new(content).strikethrough().color(DIM)),
+                    Some("in_progress") => ("☐", RichText::new(content).strong().color(Color32::from_rgb(0x8f, 0xb8, 0xff))),
+                    _ => ("☐", RichText::new(content)),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(mark).monospace());
+                    ui.label(rich.monospace().small());
+                });
+            }
+        });
+    });
+}
+
+pub fn find_urls(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '`')) {
+        if !(token.starts_with("https://") || token.starts_with("http://")) {
+            continue;
+        }
+        let url = token.trim_end_matches(['.', ',', ';', ':', '!', '?']).to_string();
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+fn autolink(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || !line.contains("http") {
+            out.push_str(line);
+            continue;
+        }
+        let mut in_code = false;
+        let mut prev = ' ';
+        let mut i = 0;
+        let bytes = line.as_bytes();
+        while i < line.len() {
+            let c = line[i..].chars().next().unwrap();
+            if c == '`' {
+                in_code = !in_code;
+            }
+            let starts = !in_code
+                && (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
+                && !matches!(prev, '(' | '<' | '[' | '"' | '\'' | '/');
+            if starts {
+                let mut end = i;
+                while end < line.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b')' | b'>' | b'`' | b'"' | b']') {
+                    end += 1;
+                }
+                let url = line[i..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                out.push('<');
+                out.push_str(url);
+                out.push('>');
+                i += url.len();
+                prev = '>';
+                continue;
+            }
+            out.push(c);
+            prev = c;
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 fn tool_input_ui(ui: &mut Ui, name: &str, input: &Value, md: &mut CommonMarkCache) {

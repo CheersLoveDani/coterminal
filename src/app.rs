@@ -1,4 +1,5 @@
-use crate::session::{Img, Session, Status, media_for_path};
+use crate::footer::{self, FooterAction, FooterCtx, InputState};
+use crate::session::{Entry, Img, Session, Status, media_for_path};
 use crate::view::{self, ACCENT, DIM, ImageRef};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use egui_commonmark::CommonMarkCache;
@@ -10,7 +11,6 @@ const PANE_BG: Color32 = Color32::from_gray(0x0f);
 const BORDER: Color32 = Color32::from_gray(0x2a);
 const FOCUS: Color32 = Color32::from_rgb(0x3b, 0x78, 0xff);
 const GAP: f32 = 4.0;
-const BYPASS: Color32 = Color32::from_rgb(0xff, 0x6b, 0x80);
 const PALETTE: [[u8; 3]; 7] = [
     [0x2e, 0x7d, 0x32],
     [0x15, 0x65, 0xc0],
@@ -84,7 +84,8 @@ fn config_path() -> PathBuf {
 #[derive(Default)]
 struct Pane {
     session: Option<Session>,
-    input: String,
+    inp: InputState,
+    popup: Option<Badge>,
     attachments: Vec<(Img, &'static str)>,
     md: CommonMarkCache,
     saved_id: Option<String>,
@@ -114,11 +115,16 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Badge {
+    Agents,
+    Artifacts,
+}
+
 enum PaneAction {
     Focus,
     Start { resume: bool },
     ToggleZoom,
-    Restore,
     Stop,
 }
 
@@ -203,18 +209,27 @@ impl App {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        let zoom = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z));
-        let next = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab));
-        let prev = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab));
+        let zoom = take_key(ctx, Key::Z, |m| m.ctrl && (m.shift || m.alt));
+        let prev = take_key(ctx, Key::Tab, |m| m.ctrl && m.shift);
+        let next = take_key(ctx, Key::Tab, |m| m.ctrl && !m.shift);
+        let mode = take_key(ctx, Key::Tab, |m| m.shift && !m.ctrl && !m.alt);
+        let verbose = take_key(ctx, Key::O, |m| m.ctrl && !m.shift && !m.alt);
+        let model = take_key(ctx, Key::P, |m| m.alt && !m.ctrl);
         let tab = &mut self.tabs[self.active];
         if zoom {
             tab.zoomed = if tab.zoomed.is_some() { None } else { Some(tab.focused) };
             self.focus_input = true;
         }
-        let busy = tab.panes[tab.focused].session.as_ref().is_some_and(|s| s.status == Status::Busy);
-        if busy && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if let Some(s) = tab.panes[tab.focused].session.as_mut() {
-                s.interrupt();
+        let pane = &mut tab.panes[tab.focused];
+        if verbose {
+            pane.inp.verbose = !pane.inp.verbose;
+        }
+        if model {
+            pane.inp.model_picker = !pane.inp.model_picker;
+        }
+        if let Some(s) = pane.session.as_mut() {
+            if mode {
+                footer::cycle_mode(s);
             }
         }
         if next || prev {
@@ -260,10 +275,10 @@ impl App {
                     pane.attachments.push((Img::from_bytes(bytes, ext), media));
                 }
                 _ => {
-                    if !pane.input.is_empty() && !pane.input.ends_with(' ') {
-                        pane.input.push(' ');
+                    if !pane.inp.text.is_empty() && !pane.inp.text.ends_with(' ') {
+                        pane.inp.text.push(' ');
                     }
-                    pane.input.push_str(&format!("\"{}\"", path.display()));
+                    pane.inp.text.push_str(&format!("\"{}\"", path.display()));
                 }
             }
         }
@@ -470,10 +485,6 @@ impl App {
                 tab.zoomed = if tab.zoomed.is_some() { None } else { Some(i) };
                 self.focus_input = true;
             }
-            PaneAction::Restore => {
-                tab.zoomed = None;
-                self.focus_input = true;
-            }
             PaneAction::Stop => {
                 let pane = &mut tab.panes[i];
                 if let Some(mut s) = pane.session.take() {
@@ -502,33 +513,9 @@ impl App {
 
         let inner = rect.shrink(6.0);
         let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-        let mut action = None;
-
-        let header_title = match &pane.session {
-            Some(s) => {
-                let id = s.session_id.as_deref().map(|id| &id[..8.min(id.len())]).unwrap_or("…");
-                format!("{tab_label} / {} · {} · {id}", PANE_LABELS[i], s.model.as_deref().unwrap_or("claude"))
-            }
-            None => format!("{tab_label} / {}", PANE_LABELS[i]),
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(header_title).small().color(if focused { Color32::from_gray(0xd0) } else { DIM }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pane.session.is_some() && chrome_button(ui, ChromeIcon::Close, "End this Claude (resumable)") {
-                    action = Some(PaneAction::Stop);
-                }
-                let max_tip = if zoomed { "Restore (Ctrl+Shift+Z)" } else { "Maximise (Ctrl+Shift+Z)" };
-                if chrome_button(ui, if zoomed { ChromeIcon::Restore } else { ChromeIcon::Maximise }, max_tip) {
-                    action = Some(PaneAction::ToggleZoom);
-                }
-                if zoomed && chrome_button(ui, ChromeIcon::Minimise, "Back to the grid") {
-                    action = Some(PaneAction::Restore);
-                }
-            });
-        });
 
         let Some(session) = pane.session.as_mut() else {
-            let body = ui.available_rect_before_wrap();
+            let body = inner;
             let resp = ui.interact(body, ui.scope_id().with("start"), Sense::click());
             let hover = resp.hovered();
             ui.painter().text(
@@ -551,12 +538,14 @@ impl App {
             if resp.clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }
-            return action;
+            return overlay_controls(&mut ui, inner, zoomed, false, None, None, &mut pane.popup);
         };
 
         let input_id = ui.scope_id().with(("input", tab_id, i));
-        let footer_h = 100.0 + if pane.attachments.is_empty() { 0.0 } else { 72.0 };
-        let scroll_h = (ui.available_height() - footer_h).max(40.0);
+        let fh_id = ui.scope_id().with(("footer_h", tab_id, i));
+        let footer_h: f32 = ui.data(|d| d.get_temp(fh_id).unwrap_or(48.0));
+        let scroll_h = (inner.height() - footer_h - 6.0).max(40.0);
+        let verbose = pane.inp.verbose;
         egui::ScrollArea::vertical()
             .id_salt(("scroll", tab_id, i))
             .max_height(scroll_h)
@@ -564,83 +553,211 @@ impl App {
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(&mut ui, |ui| {
-                ui.add_space(4.0);
-                view::transcript(ui, session, &mut pane.md, &mut self.lightbox);
+                view::transcript(ui, session, &mut pane.md, &mut self.lightbox, verbose);
                 ui.add_space(8.0);
             });
 
-        ui.separator();
-        if !pane.attachments.is_empty() {
-            let mut remove = None;
-            ui.horizontal(|ui| {
-                for (k, (img, _)) in pane.attachments.iter().enumerate() {
-                    let r = ui.add(
-                        egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                            .max_size(vec2(96.0, 64.0))
-                            .corner_radius(3)
-                            .sense(Sense::click()),
-                    );
-                    if r.on_hover_text("Click to remove").clicked() {
-                        remove = Some(k);
-                    }
-                }
-            });
-            if let Some(k) = remove {
-                pane.attachments.remove(k);
-            }
+        let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.top() + scroll_h + 6.0), inner.max);
+        let mut fui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        let fa = footer::footer(
+            &mut fui,
+            FooterCtx {
+                inp: &mut pane.inp,
+                attachments: &mut pane.attachments,
+                session,
+                md: &mut pane.md,
+                focused,
+                focus_request: &mut self.focus_input,
+                input_id,
+            },
+        );
+        let used = fui.min_rect().height();
+        if (used - footer_h).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(fh_id, used));
+            ui.ctx().request_repaint();
         }
 
-        let has_focus = ui.memory(|m| m.has_focus(input_id));
-        let submit = has_focus && ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, Key::Enter));
-        let edit = egui::TextEdit::multiline(&mut pane.input)
-            .id(input_id)
-            .hint_text(if session.status == Status::Exited { "Claude has exited" } else { "❯ message Claude…  (Enter send · Shift+Enter newline · paste/drop images)" })
-            .desired_rows(2)
-            .desired_width(f32::INFINITY)
-            .frame(Frame::new().fill(Color32::from_gray(0x16)).inner_margin(Margin::same(6)).corner_radius(4))
-            .font(egui::TextStyle::Monospace);
-        egui::ScrollArea::vertical().id_salt(("inputscroll", tab_id, i)).max_height(120.0).show(&mut ui, |ui| {
-            ui.add(edit);
-        });
-        if focused && self.focus_input {
-            ui.memory_mut(|m| m.request_focus(input_id));
-            self.focus_input = false;
-        }
-        if submit && session.status != Status::Exited {
-            let text = pane.input.trim().to_string();
-            if !text.is_empty() || !pane.attachments.is_empty() {
-                session.send(text, std::mem::take(&mut pane.attachments));
-                pane.input.clear();
-            }
-        }
-
-        let bypass = self.claude_args.iter().any(|a| a.contains("skip-permissions") || a == "bypassPermissions");
-        ui.horizontal(|ui| match session.status {
-            Status::Busy => {
-                ui.add(egui::Spinner::new().size(11.0).color(ACCENT));
-                let secs = session.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                ui.label(RichText::new(format!("Working… {secs}s · esc to interrupt")).small().color(ACCENT));
-            }
-            Status::Starting => {
-                ui.label(RichText::new("starting…").small().color(DIM));
-            }
-            Status::Idle => {
-                if bypass {
-                    ui.label(RichText::new("⏵⏵ bypass permissions on").small().color(BYPASS));
-                }
-                ui.add(egui::Label::new(RichText::new(format!("· {}", session.cwd.display())).small().color(DIM)).truncate());
-            }
-            Status::Exited => {
-                if ui.button(RichText::new("Claude exited — restart (resume)").small()).clicked() {
-                    action = Some(PaneAction::Start { resume: true });
-                }
-            }
-        });
-        if session.status == Status::Exited && action.is_none() {
+        if session.status == Status::Exited {
             pane.saved_id = session.session_id.clone().or(pane.saved_id.take());
         }
-        action
+        let agents = agent_list(session);
+        let artifacts = artifact_list(session);
+        let overlay = overlay_controls(&mut ui, inner, zoomed, true, Some(&agents), Some(&artifacts), &mut pane.popup);
+        match fa {
+            Some(FooterAction::Clear) => Some(PaneAction::Start { resume: false }),
+            Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
+            Some(FooterAction::Stop) => Some(PaneAction::Stop),
+            None => overlay,
+        }
     }
+}
+
+struct AgentInfo {
+    title: String,
+    kind: String,
+    steps: Vec<String>,
+    running: bool,
+}
+
+fn agent_list(session: &Session) -> Vec<AgentInfo> {
+    session
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Tool { name, input, result, children, .. } if name == "Agent" || name == "Task" => Some(AgentInfo {
+                title: input.get("description").and_then(|v| v.as_str()).unwrap_or("agent").to_string(),
+                kind: input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose").to_string(),
+                steps: children.iter().map(|c| format!("{}({})", c.name, view::tool_summary(&c.name, &c.input))).collect(),
+                running: result.is_none() && session.status != Status::Exited,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn artifact_list(session: &Session) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push = |title: String, url: String, out: &mut Vec<(String, String)>| {
+        if !out.iter().any(|(_, u)| *u == url) {
+            out.push((title, url));
+        }
+    };
+    for e in &session.entries {
+        match e {
+            Entry::Tool { name, input, result: Some(r), .. } if name.to_lowercase().contains("artifact") && !r.is_error => {
+                let title = input.get("title").and_then(|v| v.as_str()).unwrap_or("Artifact").to_string();
+                for url in view::find_urls(&r.text).into_iter().filter(|u| u.contains("claude.ai")) {
+                    push(title.clone(), url, &mut out);
+                }
+            }
+            Entry::Text { text, .. } => {
+                for url in view::find_urls(text).into_iter().filter(|u| u.contains("claude.ai") && u.contains("artifact")) {
+                    push("Artifact".into(), url, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn overlay_controls(
+    ui: &mut Ui,
+    inner: Rect,
+    zoomed: bool,
+    has_session: bool,
+    agents: Option<&[AgentInfo]>,
+    artifacts: Option<&[(String, String)]>,
+    popup: &mut Option<Badge>,
+) -> Option<PaneAction> {
+    let mut action = None;
+    let hovered = ui.rect_contains_pointer(inner.expand(6.0));
+    let mut x = inner.right();
+    let y = inner.top();
+    let mut button = |ui: &mut Ui, w: f32, salt: &str| -> (Rect, egui::Response) {
+        x -= w;
+        let r = Rect::from_min_size(pos2(x, y), vec2(w, 20.0));
+        x -= 3.0;
+        let resp = ui.interact(r, ui.scope_id().with(("ov", salt)), Sense::click());
+        let fill = if resp.hovered() { Color32::from_gray(0x30) } else { Color32::from_rgba_unmultiplied(0x16, 0x16, 0x16, 230) };
+        ui.painter().rect_filled(r, 4, fill);
+        (r, resp)
+    };
+    if has_session && hovered {
+        let (r, resp) = button(ui, 22.0, "close");
+        paint_icon(ui, r, ChromeIcon::Close, resp.hovered(), 0.8);
+        if resp.on_hover_text("End this Claude (resumable)").clicked() {
+            action = Some(PaneAction::Stop);
+        }
+    }
+    if hovered {
+        let (r, resp) = button(ui, 22.0, "max");
+        paint_icon(ui, r, if zoomed { ChromeIcon::Restore } else { ChromeIcon::Maximise }, resp.hovered(), 0.8);
+        if resp.on_hover_text(if zoomed { "Restore (Ctrl+Shift+Z)" } else { "Maximise (Ctrl+Shift+Z)" }).clicked() {
+            action = Some(PaneAction::ToggleZoom);
+        }
+    }
+
+    let mut badge_rects = Vec::new();
+    if let Some(arts) = artifacts.filter(|a| !a.is_empty()) {
+        let label = format!("◈ {}", arts.len());
+        let (r, resp) = button(ui, 44.0, "artifacts");
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.5), Color32::from_rgb(0x6c, 0xb6, 0xff));
+        if resp.on_hover_text("Artifacts").clicked() {
+            *popup = if *popup == Some(Badge::Artifacts) { None } else { Some(Badge::Artifacts) };
+        }
+        badge_rects.push((Badge::Artifacts, r));
+    }
+    if let Some(ags) = agents.filter(|a| !a.is_empty()) {
+        let running = ags.iter().filter(|a| a.running).count();
+        let (label, color) = if running > 0 { (format!("⧉ {running}"), ACCENT) } else { (format!("⧉ {}", ags.len()), DIM) };
+        let (r, resp) = button(ui, 44.0, "agents");
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.5), color);
+        let tip = if running > 0 { format!("{running} agents working") } else { format!("{} agents finished", ags.len()) };
+        if resp.on_hover_text(tip).clicked() {
+            *popup = if *popup == Some(Badge::Agents) { None } else { Some(Badge::Agents) };
+        }
+        badge_rects.push((Badge::Agents, r));
+    }
+
+    let Some(which) = *popup else { return action };
+    let Some(&(_, anchor)) = badge_rects.iter().find(|(b, _)| *b == which) else {
+        *popup = None;
+        return action;
+    };
+    let width = (inner.width() * 0.8).min(520.0);
+    let area = egui::Area::new(ui.scope_id().with(("popup", which as u8)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2((anchor.right() - width).max(inner.left()), anchor.bottom() + 4.0))
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(width);
+                egui::ScrollArea::vertical().max_height(inner.height() * 0.7).show(ui, |ui| match which {
+                    Badge::Agents => {
+                        for a in agents.unwrap_or_default() {
+                            let (dot, color) = if a.running { ("●", ACCENT) } else { ("●", view::GREEN) };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(dot).color(color));
+                                ui.label(RichText::new(&a.title).strong());
+                                ui.label(RichText::new(format!("{} · {} tool uses", a.kind, a.steps.len())).small().color(DIM));
+                            });
+                            for st in a.steps.iter().rev().take(if a.running { 5 } else { 2 }).rev() {
+                                ui.add(egui::Label::new(RichText::new(format!("   ⎿ {st}")).monospace().small().color(DIM)).truncate());
+                            }
+                            ui.add_space(4.0);
+                        }
+                    }
+                    Badge::Artifacts => {
+                        for (title, url) in artifacts.unwrap_or_default() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("◈").color(Color32::from_rgb(0x6c, 0xb6, 0xff)));
+                                if ui.link(RichText::new(title).strong()).on_hover_text(url).clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                }
+                            });
+                            ui.label(RichText::new(url).small().color(DIM));
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+            });
+        });
+    if area.response.clicked_elsewhere() && !badge_rects.iter().any(|(_, r)| ui.input(|i| i.pointer.interact_pos().is_some_and(|p| r.contains(p)))) {
+        *popup = None;
+    }
+    action
+}
+
+fn take_key(ctx: &egui::Context, key: Key, pred: impl Fn(Modifiers) -> bool) -> bool {
+    ctx.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && pred(*modifiers)));
+        let hit = i.events.len() != before;
+        if hit {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: false, .. } if *k == key));
+        }
+        hit
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -656,12 +773,6 @@ fn window_button(ui: &mut Ui, rect: Rect, icon: ChromeIcon) -> bool {
     let resp = ui.interact(rect, ui.scope_id().with(("winbtn", icon as u8)), Sense::click());
     paint_icon(ui, rect, icon, resp.hovered(), 1.0);
     resp.clicked()
-}
-
-fn chrome_button(ui: &mut Ui, icon: ChromeIcon, tip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
-    paint_icon(ui, rect, icon, resp.hovered(), 0.8);
-    resp.on_hover_text(tip).clicked()
 }
 
 fn paint_icon(ui: &mut Ui, rect: Rect, icon: ChromeIcon, hovered: bool, k: f32) {
