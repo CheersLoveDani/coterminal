@@ -1,0 +1,18 @@
+[package]
+name = "claude-grid"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arboard = "3"
+base64 = "0.23.1"
+dirs = "7.0.0"
+eframe = "0.38"
+egui = "0.38"
+egui_commonmark = { version = "0.27", features = ["better_syntax_highlighting"] }
+egui_extras = { version = "0.38", features = ["all_loaders"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+rfd = "0.18"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v4"] }

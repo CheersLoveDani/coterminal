@@ -1,0 +1,91 @@
+#![windows_subsystem = "windows"]
+
+mod app;
+mod session;
+mod view;
+
+use std::sync::Arc;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Claude Grid")
+            .with_inner_size([1600.0, 1000.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_drag_and_drop(true)
+            .with_decorations(false)
+            .with_resizable(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Claude Grid",
+        options,
+        Box::new(|cc| {
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            setup_style(&cc.egui_ctx);
+            Ok(Box::new(app::App::new()))
+        }),
+    )
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let font_dir = std::path::Path::new(&windir).join("Fonts");
+    let mut load = |name: &str, file: &str| -> bool {
+        match std::fs::read(font_dir.join(file)) {
+            Ok(bytes) => {
+                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let ui_font = load("ui", "segoeui.ttf");
+    let mono = load("mono", "CascadiaMono.ttf") || load("mono", "consola.ttf");
+    let sym = load("sym", "seguisym.ttf");
+    let emoji = load("emoji", "seguiemj.ttf");
+
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    if ui_font {
+        prop.insert(0, "ui".into());
+    }
+    if mono {
+        prop.insert(0, "mono".into());
+    }
+    if sym {
+        prop.push("sym".into());
+    }
+    if emoji {
+        prop.push("emoji".into());
+    }
+    let monos = fonts.families.entry(egui::FontFamily::Monospace).or_default();
+    if mono {
+        monos.insert(0, "mono".into());
+    }
+    if sym {
+        monos.push("sym".into());
+    }
+    if emoji {
+        monos.push("emoji".into());
+    }
+    ctx.set_fonts(fonts);
+
+    let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(egui::Color32::from_rgb(0xcc, 0xcc, 0xcc));
+    visuals.panel_fill = egui::Color32::from_rgb(0x0c, 0x0c, 0x0c);
+    visuals.window_fill = egui::Color32::from_gray(0x16);
+    visuals.extreme_bg_color = egui::Color32::from_gray(0x16);
+    visuals.hyperlink_color = egui::Color32::from_rgb(0x3b, 0x8e, 0xea);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(0x26, 0x4f, 0x78);
+    ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles.insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(15.0, FontFamily::Monospace));
+        style.text_styles.insert(TextStyle::Small, FontId::new(12.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
+        style.spacing.scroll.floating = true;
+    });
+}
