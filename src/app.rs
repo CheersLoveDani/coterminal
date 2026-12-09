@@ -32,8 +32,6 @@ struct TabConfig {
     #[serde(default)]
     history: Vec<String>,
     #[serde(default)]
-    open: Vec<bool>,
-    #[serde(default)]
     args: String,
 }
 
@@ -74,7 +72,6 @@ fn new_tab_config(cwd: &std::path::Path, index: usize) -> TabConfig {
         cwd: cwd.to_path_buf(),
         sessions: vec![None; 4],
         history: Vec::new(),
-        open: vec![false; 4],
         args: String::new(),
     }
 }
@@ -105,7 +102,6 @@ struct Tab {
     panes: Vec<Pane>,
     focused: usize,
     zoomed: Option<usize>,
-    restored: bool,
     recent: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<crate::session::PastSession>>>>>,
     recent_at: Option<std::time::Instant>,
 }
@@ -118,7 +114,7 @@ impl Tab {
                 ..Default::default()
             })
             .collect();
-        Self { cfg, panes, focused: 0, zoomed: None, restored: false, recent: None, recent_at: None }
+        Self { cfg, panes, focused: 0, zoomed: None, recent: None, recent_at: None }
     }
 
     fn recent_sessions(&mut self, ctx: &egui::Context) -> Option<Vec<crate::session::PastSession>> {
@@ -216,7 +212,6 @@ impl App {
                             .or_else(|| p.saved_id.clone())
                     })
                     .collect(),
-                open: t.panes.iter().map(|p| p.session.as_ref().is_some_and(|s| s.status != Status::Exited)).collect(),
                 ..t.cfg.clone()
             })
             .collect();
@@ -607,7 +602,7 @@ impl App {
                     if tab.cfg.cwd != edit.cwd {
                         tab.recent_at = None;
                     }
-                    tab.cfg = TabConfig { sessions: tab.cfg.sessions.clone(), open: tab.cfg.open.clone(), ..edit };
+                    tab.cfg = TabConfig { sessions: tab.cfg.sessions.clone(), ..edit };
                     self.dirty = true;
                 }
             }
@@ -646,15 +641,6 @@ impl App {
         let clicked_at = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
         let released_at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
         let mut actions = Vec::new();
-        let tab = &mut self.tabs[self.active];
-        if !tab.restored {
-            tab.restored = true;
-            for k in 0..4 {
-                if tab.cfg.open.get(k).copied().unwrap_or(false) && tab.panes[k].saved_id.is_some() && tab.panes[k].session.is_none() {
-                    actions.push((k, PaneAction::Start { resume: true }));
-                }
-            }
-        }
         for &(i, rect) in &rects {
             if clicked_at.is_some_and(|p| rect.contains(p)) && i != self.tabs[self.active].focused {
                 actions.push((i, PaneAction::Focus));
