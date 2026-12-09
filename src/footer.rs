@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
-const LOCAL_COMMANDS: [(&str, &str); 10] = [
+const LOCAL_COMMANDS: [(&str, &str); 12] = [
+    ("quit", "End this Claude (click the pane to start again)"),
+    ("remote-control", "Toggle Remote Control (claude.ai / mobile)"),
     ("status", "Model, mode, folder, session and MCP servers"),
     ("mcp", "MCP servers and their connection state"),
     ("agents", "List the available subagents"),
@@ -29,6 +31,7 @@ pub struct InputState {
     pub verbose: bool,
     pub model_picker: bool,
     pub picker_sel: Option<usize>,
+    pub color: Option<Color32>,
     pub help: bool,
     pub files: Option<Vec<String>>,
     pub card_sel: usize,
@@ -52,6 +55,20 @@ pub fn mode_label(mode: &str) -> Option<(&'static str, Color32)> {
         "bypassPermissions" => Some(("⏵⏵ bypass permissions on", Color32::from_rgb(0xff, 0x6b, 0x80))),
         _ => None,
     }
+}
+
+fn parse_color(name: &str) -> Option<Color32> {
+    Some(match name.trim() {
+        "red" => Color32::from_rgb(0xe0, 0x5a, 0x5a),
+        "blue" => Color32::from_rgb(0x3b, 0x78, 0xff),
+        "green" => Color32::from_rgb(0x4e, 0xba, 0x65),
+        "yellow" => Color32::from_rgb(0xe5, 0xc0, 0x7b),
+        "purple" => Color32::from_rgb(0xaf, 0x87, 0xff),
+        "orange" => Color32::from_rgb(0xef, 0x8c, 0x2b),
+        "pink" => Color32::from_rgb(0xff, 0x6b, 0xb0),
+        "cyan" => Color32::from_rgb(0x48, 0xc8, 0xd8),
+        _ => return None,
+    })
 }
 
 pub fn cycle_mode(session: &mut Session) {
@@ -378,8 +395,14 @@ fn body(
                 let m = session.permission_mode.clone();
                 session.info(format!("Permission mode: {m}"));
             }
-            _ if session.terminal_only.iter().any(|t| t == name) => {
-                session.info(format!("/{name} only works in the terminal version of Claude Code"));
+            "remote-control" | "rc" => {
+                let on = session.remote_url.is_none();
+                session.set_remote(on);
+                session.info(if on { "Remote Control on".into() } else { "Remote Control off".into() });
+            }
+            "color" => {
+                inp.color = parse_color(arg);
+                session.send(text, std::mem::take(attachments));
             }
             _ => session.send(text, std::mem::take(attachments)),
         }

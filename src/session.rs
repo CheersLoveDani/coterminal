@@ -128,6 +128,8 @@ pub struct Session {
     pub terminal_only: Vec<String>,
     pub model_choice: Option<String>,
     pub activity: Option<String>,
+    pub remote_url: Option<String>,
+    pub title: Option<String>,
     pub permission_mode: String,
     pub pending: VecDeque<PermissionRequest>,
     pub out_tokens: usize,
@@ -166,6 +168,8 @@ impl Session {
             terminal_only: Vec::new(),
             model_choice: None,
             activity: None,
+            remote_url: None,
+            title: None,
             permission_mode: "default".into(),
             pending: VecDeque::new(),
             out_tokens: 0,
@@ -228,6 +232,7 @@ impl Session {
         spawn_reader(stderr, tx.clone(), ctx.clone(), Incoming::Stderr);
         session.status = Status::Idle;
         session.write_line(&json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}));
+        session.set_remote(true);
         session
     }
 
@@ -299,6 +304,11 @@ impl Session {
         match v.get("type").and_then(Value::as_str) {
             Some("control_request") => return self.on_control_request(&v),
             Some("control_response") => return self.on_control_response(&v),
+            Some("control_cancel_request") => {
+                let id = v.get("request_id").and_then(Value::as_str).unwrap_or_default();
+                self.pending.retain(|p| p.request_id != id);
+                return;
+            }
             _ => {}
         }
         if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
@@ -346,6 +356,9 @@ impl Session {
                         if let Some(err) = v.get("compact_error").and_then(Value::as_str) {
                             self.entries.push(Entry::Info(format!("Compact failed: {err}")));
                         }
+                    }
+                    Some("session_title_changed") => {
+                        self.title = v.get("title").and_then(Value::as_str).map(str::to_string);
                     }
                     Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
                     Some("task_notification") | Some("task_started") => {
@@ -449,10 +462,16 @@ impl Session {
     }
 
     fn on_user(&mut self, v: &Value, from_history: bool) {
+        if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
         let content = v.pointer("/message/content");
         if let Some(s) = content.and_then(Value::as_str) {
-            if from_history && !is_internal_user_text(s) {
+            if !is_internal_user_text(s) && v.get("isSynthetic").and_then(Value::as_bool) != Some(true) {
                 self.entries.push(Entry::User { text: s.to_string(), images: Vec::new() });
+                if !from_history {
+                    self.mark_remote_turn();
+                }
             }
             return;
         }
@@ -469,13 +488,13 @@ impl Session {
                         _ => self.entries.push(Entry::Info(result.text)),
                     }
                 }
-                Some("text") if from_history => {
+                Some("text") if from_history || v.get("isSynthetic").and_then(Value::as_bool) != Some(true) => {
                     let t = b.get("text").and_then(Value::as_str).unwrap_or_default();
                     if !is_internal_user_text(t) {
                         text.push_str(t);
                     }
                 }
-                Some("image") if from_history => {
+                Some("image") => {
                     if let Some(img) = image_from_block(b) {
                         images.push(img);
                     }
@@ -485,7 +504,19 @@ impl Session {
         }
         if !text.is_empty() || !images.is_empty() {
             self.entries.push(Entry::User { text, images });
+            if !from_history {
+                self.mark_remote_turn();
+            }
         }
+    }
+
+    fn mark_remote_turn(&mut self) {
+        if self.status == Status::Busy {
+            return;
+        }
+        self.status = Status::Busy;
+        self.out_tokens = 0;
+        self.busy_since = Some(Instant::now());
     }
 
     pub fn send(&mut self, text: String, images: Vec<(Img, &'static str)>) {
@@ -588,6 +619,14 @@ impl Session {
             .unwrap_or_else(|| "unknown".into())
     }
 
+    pub fn set_remote(&mut self, enabled: bool) {
+        let msg = json!({"type": "control_request", "request_id": "rc", "request": {"subtype": "remote_control", "enabled": enabled}});
+        self.write_line(&msg);
+        if !enabled {
+            self.remote_url = None;
+        }
+    }
+
     pub fn info(&mut self, text: String) {
         self.entries.push(Entry::Info(text));
     }
@@ -636,6 +675,17 @@ impl Session {
 
     fn on_control_response(&mut self, v: &Value) {
         let r = &v["response"];
+        if r.get("request_id").and_then(Value::as_str) == Some("rc") {
+            match r.pointer("/response/session_url").and_then(Value::as_str) {
+                Some(url) => self.remote_url = Some(url.to_string()),
+                None => {
+                    if let Some(err) = r.get("error").and_then(Value::as_str) {
+                        self.entries.push(Entry::Info(format!("Remote Control unavailable: {err}")));
+                    }
+                }
+            }
+            return;
+        }
         if r.get("request_id").and_then(Value::as_str) != Some("init") {
             return;
         }

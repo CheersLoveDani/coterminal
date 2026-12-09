@@ -491,6 +491,9 @@ impl App {
                     pane.saved_id = s.session_id.clone().or(pane.saved_id.take());
                     s.kill();
                 }
+                pane.popup = None;
+                pane.inp.model_picker = false;
+                pane.inp.help = false;
                 if tab.zoomed == Some(i) {
                     tab.zoomed = None;
                 }
@@ -507,7 +510,13 @@ impl App {
         let tab_label = format!("{}-{}", tab_index + 1, tab.cfg.name.replace(' ', ""));
         let tab_id = tab.cfg.id;
         let pane = &mut tab.panes[i];
-        let stroke = if focused { Stroke::new(1.5, FOCUS) } else { Stroke::new(1.0, BORDER) };
+        let tint = pane.inp.color.filter(|_| pane.session.is_some());
+        let stroke = match (focused, tint) {
+            (true, Some(c)) => Stroke::new(2.0, c),
+            (true, None) => Stroke::new(1.5, FOCUS),
+            (false, Some(c)) => Stroke::new(1.0, c.gamma_multiply(0.5)),
+            (false, None) => Stroke::new(1.0, BORDER),
+        };
         ui.painter().rect_filled(rect, 4, PANE_BG);
         ui.painter().rect_stroke(rect, 4, stroke, egui::StrokeKind::Inside);
 
@@ -538,7 +547,7 @@ impl App {
             if resp.clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }
-            return overlay_controls(&mut ui, inner, zoomed, false, None, None, &mut pane.popup);
+            return overlay_controls(&mut ui, inner, zoomed, false, None, None, None, &mut pane.popup);
         };
 
         let input_id = ui.scope_id().with(("input", tab_id, i));
@@ -582,7 +591,8 @@ impl App {
         }
         let agents = agent_list(session);
         let artifacts = artifact_list(session);
-        let overlay = overlay_controls(&mut ui, inner, zoomed, true, Some(&agents), Some(&artifacts), &mut pane.popup);
+        let remote = session.remote_url.clone();
+        let overlay = overlay_controls(&mut ui, inner, zoomed, true, Some(&agents), Some(&artifacts), remote.as_deref(), &mut pane.popup);
         match fa {
             Some(FooterAction::Clear) => Some(PaneAction::Start { resume: false }),
             Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
@@ -648,6 +658,7 @@ fn overlay_controls(
     has_session: bool,
     agents: Option<&[AgentInfo]>,
     artifacts: Option<&[(String, String)]>,
+    remote: Option<&str>,
     popup: &mut Option<Badge>,
 ) -> Option<PaneAction> {
     let mut action = None;
@@ -679,6 +690,13 @@ fn overlay_controls(
     }
 
     let mut badge_rects = Vec::new();
+    if let Some(url) = remote {
+        let (r, resp) = button(ui, 30.0, "remote");
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, "RC", FontId::monospace(11.5), view::GREEN);
+        if resp.on_hover_text(format!("Remote Control on: {url}\nClick to open")).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
     if let Some(arts) = artifacts.filter(|a| !a.is_empty()) {
         let label = format!("◈ {}", arts.len());
         let (r, resp) = button(ui, 44.0, "artifacts");
