@@ -136,6 +136,7 @@ pub struct App {
     focus_input: bool,
     renaming: Option<(usize, String)>,
     dirty: bool,
+    click_refocus: bool,
     autostart: Option<String>,
 }
 
@@ -158,6 +159,7 @@ impl App {
             focus_input: true,
             renaming: None,
             dirty: false,
+            click_refocus: false,
             autostart: std::env::args().skip_while(|a| a != "--prompt").nth(1),
         }
     }
@@ -215,7 +217,44 @@ impl App {
         let mode = take_key(ctx, Key::Tab, |m| m.shift && !m.ctrl && !m.alt);
         let verbose = take_key(ctx, Key::O, |m| m.ctrl && !m.shift && !m.alt);
         let model = take_key(ctx, Key::P, |m| m.alt && !m.ctrl);
+        let page_next = take_key(ctx, Key::PageDown, |m| m.ctrl);
+        let page_prev = take_key(ctx, Key::PageUp, |m| m.ctrl);
+        let new_tab = take_key(ctx, Key::T, |m| m.ctrl && !m.shift && !m.alt);
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let jump = digits.iter().position(|k| take_key(ctx, *k, |m| m.ctrl && !m.alt && !m.shift));
+        let pane_next = take_key(ctx, Key::ArrowRight, |m| m.alt && !m.ctrl);
+        let pane_prev = take_key(ctx, Key::ArrowLeft, |m| m.alt && !m.ctrl);
+        let pane_down = take_key(ctx, Key::ArrowDown, |m| m.alt && !m.ctrl);
+        let pane_up = take_key(ctx, Key::ArrowUp, |m| m.alt && !m.ctrl);
+        if self.click_refocus {
+            self.click_refocus = false;
+            if ctx.memory(|m| m.focused().is_none()) {
+                self.focus_input = true;
+            }
+        }
+        if new_tab {
+            self.add_tab();
+        }
+        if let Some(d) = jump {
+            self.active = if d == 8 { self.tabs.len() - 1 } else { d.min(self.tabs.len() - 1) };
+            self.focus_input = true;
+            self.dirty = true;
+        }
         let tab = &mut self.tabs[self.active];
+        if pane_next || pane_prev || pane_down || pane_up {
+            let f = tab.focused;
+            tab.focused = if pane_next {
+                (f + 1) % 4
+            } else if pane_prev {
+                (f + 3) % 4
+            } else {
+                (f + 2) % 4
+            };
+            if tab.zoomed.is_some() {
+                tab.zoomed = Some(tab.focused);
+            }
+            self.focus_input = true;
+        }
         if zoom {
             tab.zoomed = if tab.zoomed.is_some() { None } else { Some(tab.focused) };
             self.focus_input = true;
@@ -232,6 +271,8 @@ impl App {
                 footer::cycle_mode(s);
             }
         }
+        let next = next || page_next;
+        let prev = prev || page_prev;
         if next || prev {
             let n = self.tabs.len();
             self.active = if next { (self.active + 1) % n } else { (self.active + n - 1) % n };
@@ -289,6 +330,7 @@ impl App {
         let mut close = None;
         let mut select = None;
         let mut change_dir = None;
+        let mut add = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -310,9 +352,9 @@ impl App {
                 let base = Color32::from_rgb(r, g, b);
                 let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
-                let galley = ui.painter().layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE);
-                let width = (galley.size().x + 60.0).max(150.0);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+                let galley = ui.painter().layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
+                let width = (galley.size().x + 64.0).max(170.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
                 ui.painter().rect_filled(rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
                 let mut text_x = rect.left() + 12.0;
                 if tab.busy() {
@@ -363,18 +405,13 @@ impl App {
                 });
             }
             ui.add_space(6.0);
-            if ui.add(egui::Button::new(RichText::new("+").size(16.0)).frame(false)).on_hover_text("New tab (pick a folder)").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the new tab").pick_folder() {
-                    let cfg = new_tab_config(&dir, self.tabs.len());
-                    self.tabs.push(Tab::new(cfg));
-                    self.active = self.tabs.len() - 1;
-                    self.dirty = true;
-                }
+            if ui.add(egui::Button::new(RichText::new("+").size(18.0)).frame(false)).on_hover_text("New tab (Ctrl+T)").clicked() {
+                add = true;
             }
             let ctrl_w = 46.0 * 3.0;
             let rest = ui.available_rect_before_wrap();
             let bar = ui.max_rect();
-            let drag_rect = Rect::from_min_max(pos2(rest.left(), bar.top() - 6.0), pos2(rest.right() - ctrl_w, bar.bottom()));
+            let drag_rect = Rect::from_min_max(pos2(rest.left(), bar.top()), pos2(rest.right() - ctrl_w, bar.bottom()));
             let drag = ui.interact(drag_rect, ui.scope_id().with("titlebar"), Sense::click_and_drag());
             let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             if drag.double_clicked() {
@@ -385,7 +422,7 @@ impl App {
             let mut x = rest.right() - ctrl_w;
             let icons = [ChromeIcon::Minimise, if maximized { ChromeIcon::Restore } else { ChromeIcon::Maximise }, ChromeIcon::Close];
             for icon in icons {
-                let r = Rect::from_min_max(pos2(x, bar.top() - 6.0), pos2(x + 46.0, bar.bottom()));
+                let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + 46.0, bar.bottom()));
                 x += 46.0;
                 if window_button(ui, r, icon) {
                     let cmd = match icon {
@@ -397,6 +434,9 @@ impl App {
                 }
             }
         });
+        if add {
+            self.add_tab();
+        }
         if let Some(i) = select {
             self.active = i;
             self.focus_input = true;
@@ -421,6 +461,15 @@ impl App {
         }
     }
 
+    fn add_tab(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().set_title("Folder for the new tab").pick_folder() else { return };
+        let cfg = new_tab_config(&dir, self.tabs.len());
+        self.tabs.push(Tab::new(cfg));
+        self.active = self.tabs.len() - 1;
+        self.focus_input = true;
+        self.dirty = true;
+    }
+
     fn grid(&mut self, ui: &mut Ui) -> Vec<(usize, Rect)> {
         let area = ui.available_rect_before_wrap();
         let tab = &self.tabs[self.active];
@@ -440,10 +489,14 @@ impl App {
         };
 
         let clicked_at = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
+        let released_at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
         let mut actions = Vec::new();
         for &(i, rect) in &rects {
             if clicked_at.is_some_and(|p| rect.contains(p)) && i != self.tabs[self.active].focused {
                 actions.push((i, PaneAction::Focus));
+            }
+            if released_at.is_some_and(|p| rect.contains(p)) {
+                self.click_refocus = true;
             }
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", self.tabs[self.active].cfg.id, i)));
             child.set_clip_rect(rect);
@@ -872,7 +925,7 @@ impl eframe::App for App {
         self.handle_hotkeys(&ctx);
 
         egui::Panel::top("tabs")
-            .frame(Frame::new().fill(Color32::from_gray(0x1c)).inner_margin(Margin { left: 6, right: 0, top: 6, bottom: 0 }))
+            .frame(Frame::new().fill(Color32::from_gray(0x1c)).inner_margin(Margin { left: 4, right: 0, top: 0, bottom: 0 }))
             .show(ui, |ui| self.tab_bar(ui));
 
         let rects = egui::CentralPanel::no_frame()
