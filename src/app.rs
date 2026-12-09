@@ -361,9 +361,9 @@ impl App {
                 let base = Color32::from_rgb(r, g, b);
                 let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
-                let galley = ui.painter().layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
-                let width = (galley.size().x + 64.0).max(170.0);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+                let galley = ui.painter().layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE);
+                let width = (galley.size().x + 60.0).max(150.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
                 ui.painter().rect_filled(rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
                 let mut text_x = rect.left() + 12.0;
                 if tab.busy() {
