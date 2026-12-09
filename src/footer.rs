@@ -32,6 +32,7 @@ pub struct InputState {
     pub model_picker: bool,
     pub picker_sel: Option<usize>,
     pub color: Option<Color32>,
+    pub pending_send: Option<String>,
     pub help: bool,
     pub files: Option<Vec<String>>,
     pub card_sel: usize,
@@ -304,7 +305,7 @@ fn body(
     let bash_mode = inp.text.starts_with('!');
     let border = if bash_mode { BASH } else if focused { Color32::from_gray(0x55) } else { Color32::from_gray(0x2a) };
     let hint = match session.status {
-        Status::Exited => "Claude has exited",
+        Status::Exited => "❯ Claude stopped: type a message or press Enter to start it again",
         Status::Busy => "❯ queue a message…",
         _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)",
     };
@@ -335,8 +336,17 @@ fn body(
         inp.text.clear();
     }
 
-    if !submit || session.status == Status::Exited {
+    if !submit {
         return action;
+    }
+    if session.status == Status::Exited && !inp.text.trim_start().starts_with('/') {
+        let text = inp.text.trim().to_string();
+        inp.text.clear();
+        if !text.is_empty() {
+            inp.history.push(text.clone());
+            inp.pending_send = Some(text);
+        }
+        return Some(FooterAction::Resume);
     }
     let text = inp.text.trim().to_string();
     if text.is_empty() && attachments.is_empty() {
@@ -468,7 +478,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
                 ui.label(RichText::new("starting…").small().color(DIM));
             }
             Status::Exited => {
-                ui.label(RichText::new("Claude exited · /resume to continue · /clear for a new one").small().color(RED));
+                ui.label(RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(RED));
             }
             Status::Idle => {}
         }

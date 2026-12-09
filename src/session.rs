@@ -756,6 +756,12 @@ impl Drop for Session {
     }
 }
 
+pub fn transcript_exists(id: &str) -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return false };
+    projects.flatten().any(|d| d.path().join(format!("{id}.jsonl")).is_file())
+}
+
 pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
     const EXTS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
     let mut out: Vec<PathBuf> = Vec::new();

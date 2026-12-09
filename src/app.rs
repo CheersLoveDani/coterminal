@@ -1,5 +1,5 @@
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
-use crate::session::{Entry, Img, Session, Status, media_for_path};
+use crate::session::{Entry, Img, Session, Status, media_for_path, transcript_exists};
 use crate::view::{self, ACCENT, DIM, ImageRef};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use egui_commonmark::CommonMarkCache;
@@ -101,7 +101,10 @@ struct Tab {
 impl Tab {
     fn new(cfg: TabConfig) -> Self {
         let panes = (0..4)
-            .map(|i| Pane { saved_id: cfg.sessions.get(i).cloned().flatten(), ..Default::default() })
+            .map(|i| Pane {
+                saved_id: cfg.sessions.get(i).cloned().flatten().filter(|id| transcript_exists(id)),
+                ..Default::default()
+            })
             .collect();
         Self { cfg, panes, focused: 0, zoomed: None }
     }
@@ -172,7 +175,13 @@ impl App {
                 sessions: t
                     .panes
                     .iter()
-                    .map(|p| p.session.as_ref().and_then(|s| s.session_id.clone()).or_else(|| p.saved_id.clone()))
+                    .map(|p| {
+                        p.session
+                            .as_ref()
+                            .filter(|s| s.entries.iter().any(|e| matches!(e, Entry::User { .. })))
+                            .and_then(|s| s.session_id.clone())
+                            .or_else(|| p.saved_id.clone())
+                    })
                     .collect(),
                 ..t.cfg.clone()
             })
@@ -195,7 +204,7 @@ impl App {
                 let Some(s) = pane.session.as_mut() else { continue };
                 let before = s.session_id.clone();
                 s.poll();
-                if s.session_id != before {
+                if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
                     pane.saved_id = s.session_id.clone();
                     self.dirty = true;
                 }
@@ -522,12 +531,16 @@ impl App {
             }
             PaneAction::Start { resume } => {
                 let pane = &mut tab.panes[i];
-                let id = if resume { pane.saved_id.clone() } else { None };
+                let id = if resume { pane.saved_id.clone().filter(|id| transcript_exists(id)) } else { None };
                 let env = [
                     ("CLAUDE_TAB".to_string(), format!("{}-{}", self.active + 1, tab.cfg.name.replace(' ', ""))),
                     ("CLAUDE_INSTANCE".to_string(), PANE_LABELS[i].to_string()),
                 ];
-                pane.session = Some(Session::spawn(&tab.cfg.cwd, id.as_deref(), &args, &env, ctx));
+                let mut session = Session::spawn(&tab.cfg.cwd, id.as_deref(), &args, &env, ctx);
+                if let Some(text) = pane.inp.pending_send.take() {
+                    session.send(text, std::mem::take(&mut pane.attachments));
+                }
+                pane.session = Some(session);
                 pane.md = CommonMarkCache::default();
                 tab.focused = i;
                 self.focus_input = true;
@@ -541,7 +554,10 @@ impl App {
             PaneAction::Stop => {
                 let pane = &mut tab.panes[i];
                 if let Some(mut s) = pane.session.take() {
-                    pane.saved_id = s.session_id.clone().or(pane.saved_id.take());
+                    let used = s.entries.iter().any(|e| matches!(e, Entry::User { .. }));
+                    if used {
+                        pane.saved_id = s.session_id.clone();
+                    }
                     s.kill();
                 }
                 pane.popup = None;
@@ -639,8 +655,10 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        if session.status == Status::Exited {
-            pane.saved_id = session.session_id.clone().or(pane.saved_id.take());
+        if session.status == Status::Exited && session.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
+            if let Some(id) = session.session_id.clone().filter(|id| transcript_exists(id)) {
+                pane.saved_id = Some(id);
+            }
         }
         let agents = agent_list(session);
         let artifacts = artifact_list(session);
