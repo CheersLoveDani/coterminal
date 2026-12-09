@@ -573,7 +573,7 @@ fn help_panel(ui: &mut Ui) {
         ("Shift+Tab", "cycle permission mode"),
         ("Alt+P", "switch model"),
         ("Ctrl+O", "verbose tool output"),
-        ("Ctrl+Shift+Z", "maximise / restore pane"),
+        ("Shift+Alt+Z", "maximise / restore pane"),
         ("Ctrl+Tab / Ctrl+Shift+Tab", "next / previous tab"),
         ("Ctrl+PgDn / Ctrl+PgUp", "next / previous tab"),
         ("Ctrl+1…8, Ctrl+9", "go to tab, last tab"),

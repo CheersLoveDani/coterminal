@@ -254,7 +254,7 @@ impl App {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
-        let zoom = take_key(ctx, Key::Z, |m| m.ctrl && (m.shift || m.alt));
+        let zoom = take_key(ctx, Key::Z, |m| m.shift && m.alt && !m.ctrl);
         let prev = take_key(ctx, Key::Tab, |m| m.ctrl && m.shift);
         let next = take_key(ctx, Key::Tab, |m| m.ctrl && !m.shift);
         let mode = take_key(ctx, Key::Tab, |m| m.shift && !m.ctrl && !m.alt);
@@ -1023,7 +1023,7 @@ fn overlay_controls(
     if hovered {
         let (r, resp) = button(ui, 22.0, "max");
         paint_icon(ui, r, if zoomed { ChromeIcon::Restore } else { ChromeIcon::Maximise }, resp.hovered(), 0.8);
-        if resp.on_hover_text(if zoomed { "Restore (Ctrl+Shift+Z)" } else { "Maximise (Ctrl+Shift+Z)" }).clicked() {
+        if resp.on_hover_text(if zoomed { "Restore (Shift+Alt+Z)" } else { "Maximise (Shift+Alt+Z)" }).clicked() {
             action = Some(PaneAction::ToggleZoom);
         }
     }
