@@ -217,6 +217,19 @@ fn tool_ui(
         }
         if open {
             tool_input_ui(ui, name, input, md);
+        } else if matches!(name, "Bash" | "PowerShell") {
+            let cmd = input.get("command").and_then(Value::as_str).unwrap_or_default().trim();
+            let fits = (ui.available_width() / 8.6) as usize;
+            if cmd.lines().count() > 1 || cmd.chars().count() + name.len() + 4 > fits {
+                let lines: Vec<&str> = cmd.lines().collect();
+                let mut shown = lines.iter().take(8).copied().collect::<Vec<_>>().join("\n");
+                if lines.len() > 8 {
+                    shown.push_str(&format!("\n… +{} lines", lines.len() - 8));
+                }
+                glyph_row(ui, "⎿", |ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("$ {shown}")).monospace().color(Color32::from_gray(0xb0))).wrap());
+                });
+            }
         }
         if !children.is_empty() {
             glyph_row(ui, "⎿", |ui| {

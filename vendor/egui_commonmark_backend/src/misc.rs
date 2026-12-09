@@ -612,7 +612,7 @@ impl CodeBlock {
 
                 crate::elements::code_block(
                     ui,
-                    max_width,
+                    ui.available_width().max(max_width),
                     &self.content,
                     &mut layout,
                     scroll_to_active_match,

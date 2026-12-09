@@ -462,11 +462,15 @@ fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) {
 
 fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
     let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
-    let show = session.status != Status::Idle || mode.is_some() || inp.verbose || !session.background.is_empty() || !session.hooks.is_empty();
-    if !show {
-        return;
-    }
     ui.horizontal(|ui| {
+        let path = session.cwd.display().to_string();
+        let right = ui.max_rect().right();
+        let galley = ui.painter().layout_no_wrap(path.clone(), egui::FontId::monospace(11.0), DIM);
+        let w = galley.size().x.min(ui.available_width() * 0.45);
+        let path_rect = egui::Rect::from_min_size(egui::pos2(right - w, ui.cursor().top() + 2.0), vec2(w, 14.0));
+        ui.painter().with_clip_rect(path_rect).galley(egui::pos2(right - galley.size().x.max(w), path_rect.top()), galley, DIM);
+        ui.interact(path_rect, ui.scope_id().with("cwd"), Sense::hover()).on_hover_text(&path);
+        ui.set_max_width(ui.available_width() - w - 12.0);
         match session.status {
             Status::Busy => {
                 let t = ui.input(|i| i.time);
@@ -669,7 +673,7 @@ pub fn open_resume_picker(inp: &mut InputState, cwd: &Path, ctx: &egui::Context)
     });
 }
 
-fn ago(t: std::time::SystemTime) -> String {
+pub fn ago(t: std::time::SystemTime) -> String {
     let secs = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
     match secs {
         0..=59 => "just now".into(),

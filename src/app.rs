@@ -31,6 +31,10 @@ struct TabConfig {
     sessions: Vec<Option<String>>,
     #[serde(default)]
     history: Vec<String>,
+    #[serde(default)]
+    open: Vec<bool>,
+    #[serde(default)]
+    args: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +74,8 @@ fn new_tab_config(cwd: &std::path::Path, index: usize) -> TabConfig {
         cwd: cwd.to_path_buf(),
         sessions: vec![None; 4],
         history: Vec::new(),
+        open: vec![false; 4],
+        args: String::new(),
     }
 }
 
@@ -99,6 +105,9 @@ struct Tab {
     panes: Vec<Pane>,
     focused: usize,
     zoomed: Option<usize>,
+    restored: bool,
+    recent: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<crate::session::PastSession>>>>>,
+    recent_at: Option<std::time::Instant>,
 }
 
 impl Tab {
@@ -109,7 +118,25 @@ impl Tab {
                 ..Default::default()
             })
             .collect();
-        Self { cfg, panes, focused: 0, zoomed: None }
+        Self { cfg, panes, focused: 0, zoomed: None, restored: false, recent: None, recent_at: None }
+    }
+
+    fn recent_sessions(&mut self, ctx: &egui::Context) -> Option<Vec<crate::session::PastSession>> {
+        let stale = self.recent_at.is_none_or(|t| t.elapsed().as_secs() > 20);
+        if stale {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let keep = self.recent.as_ref().and_then(|r| r.lock().unwrap().clone());
+            *slot.lock().unwrap() = keep;
+            let (cwd, ctx, s2) = (self.cfg.cwd.clone(), ctx.clone(), slot.clone());
+            std::thread::spawn(move || {
+                let list = crate::session::list_sessions(&cwd, 30);
+                *s2.lock().unwrap() = Some(list);
+                ctx.request_repaint();
+            });
+            self.recent = Some(slot);
+            self.recent_at = Some(std::time::Instant::now());
+        }
+        self.recent.as_ref()?.lock().unwrap().clone()
     }
 
     fn busy(&self) -> bool {
@@ -142,6 +169,7 @@ pub struct App {
     lightbox: Option<ImageRef>,
     focus_input: bool,
     renaming: Option<(usize, String)>,
+    settings: Option<(usize, TabConfig)>,
     dirty: bool,
     click_refocus: bool,
     autostart: Option<String>,
@@ -165,6 +193,7 @@ impl App {
             lightbox: None,
             focus_input: true,
             renaming: None,
+            settings: None,
             dirty: false,
             click_refocus: false,
             autostart: std::env::args().skip_while(|a| a != "--prompt").nth(1),
@@ -187,6 +216,7 @@ impl App {
                             .or_else(|| p.saved_id.clone())
                     })
                     .collect(),
+                open: t.panes.iter().map(|p| p.session.as_ref().is_some_and(|s| s.status != Status::Exited)).collect(),
                 ..t.cfg.clone()
             })
             .collect();
@@ -392,6 +422,11 @@ impl App {
                     select = Some(i);
                 }
                 resp.on_hover_text(tab.cfg.cwd.display().to_string()).context_menu(|ui| {
+                    if ui.button("Tab settings…").clicked() {
+                        self.settings = Some((i, tab.cfg.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Rename").clicked() {
                         self.renaming = Some((i, tab.cfg.name.clone()));
                         ui.close();
@@ -474,6 +509,113 @@ impl App {
         }
     }
 
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some((i, edit)) = self.settings.as_mut() else { return };
+        let i = *i;
+        let mut save = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new("Tab settings")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("tab_settings").num_columns(2).spacing(vec2(12.0, 10.0)).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(360.0));
+                    ui.end_row();
+
+                    ui.label("Folder");
+                    ui.horizontal(|ui| {
+                        let mut path = edit.cwd.display().to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut path).desired_width(260.0)).changed() {
+                            edit.cwd = PathBuf::from(path);
+                        }
+                        if ui.button("Browse…").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().set_directory(&edit.cwd).pick_folder() {
+                                edit.cwd = dir;
+                            }
+                        }
+                        if ui.button("Open").on_hover_text("Open in Explorer").clicked() {
+                            let _ = std::process::Command::new("explorer.exe").arg(&edit.cwd).spawn();
+                        }
+                    });
+                    ui.end_row();
+                    if !edit.cwd.is_dir() {
+                        ui.label("");
+                        ui.label(RichText::new("That folder doesn't exist").small().color(view::RED));
+                        ui.end_row();
+                    }
+
+                    ui.label("Colour");
+                    ui.horizontal(|ui| {
+                        for c in PALETTE {
+                            let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(r, 3, Color32::from_rgb(c[0], c[1], c[2]));
+                            if edit.color == c {
+                                ui.painter().rect_stroke(r, 3, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+                            }
+                            if resp.clicked() {
+                                edit.color = c;
+                            }
+                        }
+                        ui.color_edit_button_srgb(&mut edit.color);
+                    });
+                    ui.end_row();
+
+                    ui.label("Claude options");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut edit.args)
+                            .desired_width(360.0)
+                            .hint_text("e.g. --model opus --add-dir C:\\Other"),
+                    );
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(
+                        RichText::new(format!("Always added for every pane: {}", self.claude_args.join(" ")))
+                            .small()
+                            .color(DIM),
+                    );
+                    ui.end_row();
+
+                    ui.label("Prompt history");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} prompts shared by this tab's panes", edit.history.len())).small());
+                        if ui.small_button("Clear").clicked() {
+                            edit.history.clear();
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Folder and Claude options apply to Claudes started after saving.").small().color(DIM));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() || ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            if let Some((_, edit)) = self.settings.take() {
+                if let Some(tab) = self.tabs.get_mut(i) {
+                    if tab.cfg.cwd != edit.cwd {
+                        tab.recent_at = None;
+                    }
+                    tab.cfg = TabConfig { sessions: tab.cfg.sessions.clone(), open: tab.cfg.open.clone(), ..edit };
+                    self.dirty = true;
+                }
+            }
+        } else if cancel || !open {
+            self.settings = None;
+        }
+    }
+
     fn add_tab(&mut self) {
         let Some(dir) = rfd::FileDialog::new().set_title("Folder for the new tab").pick_folder() else { return };
         let cfg = new_tab_config(&dir, self.tabs.len());
@@ -504,6 +646,15 @@ impl App {
         let clicked_at = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
         let released_at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
         let mut actions = Vec::new();
+        let tab = &mut self.tabs[self.active];
+        if !tab.restored {
+            tab.restored = true;
+            for k in 0..4 {
+                if tab.cfg.open.get(k).copied().unwrap_or(false) && tab.panes[k].saved_id.is_some() && tab.panes[k].session.is_none() {
+                    actions.push((k, PaneAction::Start { resume: true }));
+                }
+            }
+        }
         for &(i, rect) in &rects {
             if clicked_at.is_some_and(|p| rect.contains(p)) && i != self.tabs[self.active].focused {
                 actions.push((i, PaneAction::Focus));
@@ -539,8 +690,9 @@ impl App {
     }
 
     fn apply(&mut self, i: usize, action: PaneAction, ctx: &egui::Context) {
-        let args = self.claude_args.clone();
+        let mut args = self.claude_args.clone();
         let tab = &mut self.tabs[self.active];
+        args.extend(tab.cfg.args.split_whitespace().map(str::to_string));
         match action {
             PaneAction::Focus => {
                 tab.focused = i;
@@ -594,10 +746,11 @@ impl App {
 
     fn pane_ui(&mut self, ui: &mut Ui, i: usize, rect: Rect) -> Option<PaneAction> {
         let tab_index = self.active;
+        let settings_closed = self.settings.is_none();
         let tab = &mut self.tabs[tab_index];
         let focused = tab.focused == i;
         let zoomed = tab.zoomed == Some(i);
-        let tab_label = format!("{}-{}", tab_index + 1, tab.cfg.name.replace(' ', ""));
+
         let tab_id = tab.cfg.id;
         let tab_cwd = tab.cfg.cwd.clone();
         let pane = &mut tab.panes[i];
@@ -618,29 +771,79 @@ impl App {
             let body = inner;
             let resp = ui.interact(body, ui.scope_id().with("start"), Sense::click());
             let hover = resp.hovered();
+            if hover {
+                ui.painter().rect_filled(rect.shrink(1.0), 4, Color32::from_rgb(0x17, 0x1b, 0x22));
+            }
             ui.painter().text(
-                body.center() - vec2(0.0, 14.0),
-                Align2::CENTER_CENTER,
-                format!("{tab_label} / {}  -  click to start Claude", PANE_LABELS[i]),
-                FontId::monospace(14.0),
-                if hover { Color32::WHITE } else { DIM },
+                body.left_top() + vec2(4.0, 2.0),
+                Align2::LEFT_TOP,
+                format!("{}  ·  {}", PANE_LABELS[i], tab_cwd.display()),
+                FontId::monospace(12.0),
+                DIM,
             );
-            let mut resumed = false;
-            if pane.saved_id.is_some() {
-                let btn_rect = Rect::from_center_size(body.center() + vec2(0.0, 16.0), vec2(200.0, 24.0));
-                let r = ui.put(btn_rect, egui::Button::new(RichText::new("↻ resume last session").small()));
-                resumed = r.clicked();
+            let cta_color = if hover { view::ACCENT } else { Color32::from_gray(0xbb) };
+            let cta_y = body.top() + (body.height() * 0.22).clamp(40.0, 140.0);
+            ui.painter().text(
+                pos2(body.center().x, cta_y),
+                Align2::CENTER_CENTER,
+                "+  Click anywhere here for a new Claude",
+                FontId::monospace(17.0),
+                cta_color,
+            );
+            ui.painter().text(
+                pos2(body.center().x, cta_y + 24.0),
+                Align2::CENTER_CENTER,
+                "or press Enter · pick a conversation below to continue it",
+                FontId::monospace(12.0),
+                DIM,
+            );
+            let mut chosen: Option<String> = None;
+            let recent = self.tabs[tab_index].recent_sessions(ui.ctx());
+            let pane = &mut self.tabs[tab_index].panes[i];
+            let list_top = cta_y + 52.0;
+            let list_rect = Rect::from_min_max(pos2(body.left() + 12.0, list_top), pos2(body.right() - 12.0, body.bottom() - 4.0));
+            if list_rect.height() > 40.0 {
+                ui.painter().text(list_rect.left_top(), Align2::LEFT_TOP, "Recent conversations in this folder", FontId::monospace(12.5), Color32::from_gray(0xaa));
+                let mut y = list_rect.top() + 22.0;
+                let mut items: Vec<crate::session::PastSession> = recent.unwrap_or_default();
+                if let Some(last) = pane.saved_id.as_deref() {
+                    if let Some(pos) = items.iter().position(|s| s.id == last) {
+                        let s = items.remove(pos);
+                        items.insert(0, s);
+                    }
+                }
+                for s in items {
+                    if y + 34.0 > list_rect.bottom() {
+                        break;
+                    }
+                    let row = Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), 34.0));
+                    let r = ui.interact(row, ui.scope_id().with(("recent", &s.id)), Sense::click());
+                    if r.hovered() {
+                        ui.painter().rect_filled(row, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                    }
+                    let last_here = pane.saved_id.as_deref() == Some(s.id.as_str());
+                    let head = if s.title.is_empty() { s.prompt.clone() } else { s.title.clone() };
+                    let head = if last_here { format!("↻ {head}   (last in this pane)") } else { head };
+                    let p = ui.painter().with_clip_rect(row);
+                    p.text(row.left_top() + vec2(6.0, 2.0), Align2::LEFT_TOP, head, FontId::monospace(13.0), if last_here { Color32::WHITE } else { Color32::from_gray(0xd0) });
+                    p.text(
+                        row.left_top() + vec2(6.0, 18.0),
+                        Align2::LEFT_TOP,
+                        if s.title.is_empty() { footer::ago(s.modified) } else { format!("{} · {}", footer::ago(s.modified), s.prompt.chars().take(160).collect::<String>()) },
+                        FontId::monospace(11.0),
+                        DIM,
+                    );
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        chosen = Some(s.id.clone());
+                    }
+                    y += 36.0;
+                }
             }
-            let browse_rect = Rect::from_center_size(body.center() + vec2(0.0, if pane.saved_id.is_some() { 46.0 } else { 16.0 }), vec2(200.0, 24.0));
-            if ui.put(browse_rect, egui::Button::new(RichText::new("☰ browse conversations…").small())).clicked() {
-                footer::open_resume_picker(&mut pane.inp, &tab_cwd, ui.ctx());
-                return Some(PaneAction::Start { resume: false });
+            if let Some(id) = chosen {
+                return Some(PaneAction::ResumeId(id));
             }
-            let enter = focused && ui.input(|inp| inp.key_pressed(Key::Enter));
-            if resumed {
-                return Some(PaneAction::Start { resume: true });
-            }
-            if resp.clicked() || enter {
+            let enter = focused && settings_closed && ui.input(|inp| inp.key_pressed(Key::Enter));
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }
             return overlay_controls(&mut ui, inner, zoomed, false, None, None, None, &mut pane.popup);
@@ -984,6 +1187,7 @@ impl eframe::App for App {
             .inner;
         self.handle_drops(&ctx, &rects);
         view::lightbox_ui(&ctx, &mut self.lightbox);
+        self.settings_window(&ctx);
         ui.painter().rect_stroke(ctx.content_rect(), 0, Stroke::new(1.0, Color32::from_gray(0x33)), egui::StrokeKind::Inside);
 
         if self.dirty {
