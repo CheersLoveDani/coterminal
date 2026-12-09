@@ -10,7 +10,7 @@ pub const GREEN: Color32 = Color32::from_rgb(0x4e, 0xba, 0x65);
 pub const BASH: Color32 = Color32::from_rgb(0xfd, 0x5d, 0xb1);
 pub const RED: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
 const USER_BG: Color32 = Color32::from_gray(0x2a);
-const THUMB: Vec2 = Vec2::new(360.0, 260.0);
+const THUMB: Vec2 = Vec2::new(432.0, 312.0);
 
 pub enum ImageRef {
     Bytes(Img),
@@ -43,7 +43,8 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
                             thumbs(ui, images, lightbox);
                         }
                         if !text.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(text).color(Color32::from_gray(0xe8))).wrap());
+                            let adj = cell_adjust(ui);
+                            ui.add(egui::Label::new(RichText::new(text).color(Color32::from_gray(0xe8)).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
                         }
                     });
                 });
@@ -181,8 +182,10 @@ fn tool_ui(
     let arrow = if open { "▾" } else { "▸" };
     let mut header = egui::text::LayoutJob::default();
     let size = ui.style().text_styles[&egui::TextStyle::Monospace].size;
-    header.append(name, 0.0, egui::TextFormat::simple(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
-    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, egui::TextFormat::simple(egui::FontId::monospace(size), Color32::from_gray(0xcc)));
+    let adj = cell_adjust(ui);
+    let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { extra_letter_spacing: adj, ..egui::TextFormat::simple(font, color) };
+    header.append(name, 0.0, fmt(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
+    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, fmt(egui::FontId::monospace(size), Color32::from_gray(0xcc)));
     let small = egui::FontId::monospace(size * 0.85);
     let mut extras: Vec<String> = Vec::new();
     if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
@@ -475,7 +478,7 @@ pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
         for img in images {
             let r = ui.add(
                 egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                    .fit_to_original_size(1.0)
+                    .fit_to_original_size(1.2)
                     .max_size(THUMB)
                     .corner_radius(4)
                     .sense(Sense::click()),
@@ -491,7 +494,7 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
     ui.vertical(|ui| {
         let r = ui.add(
             egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                .fit_to_original_size(1.0)
+                .fit_to_original_size(1.2)
                 .max_size(THUMB)
                 .corner_radius(4)
                 .sense(Sense::click()),
@@ -533,4 +536,11 @@ pub fn fmt_secs(secs: u64) -> String {
         60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
         _ => format!("{}h {}m", secs / 3600, (secs % 3600) / 60),
     }
+}
+
+pub fn cell_adjust(ui: &Ui) -> f32 {
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size;
+    let font = egui::FontId::monospace(size);
+    let advance = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+    if advance <= 0.0 { 0.0 } else { advance.floor() - advance }
 }

@@ -89,6 +89,8 @@ fn setup_style(ctx: &egui::Context) {
     visuals.hyperlink_color = egui::Color32::from_rgb(0x3b, 0x8e, 0xea);
     visuals.selection.bg_fill = egui::Color32::from_rgb(0x26, 0x4f, 0x78);
     visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
+    visuals.text_options.subpixel_binning = false;
+    visuals.text_options.font_hinting = false;
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
         use egui::{FontFamily, FontId, TextStyle};

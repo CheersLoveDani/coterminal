@@ -181,7 +181,7 @@ pub struct Style {
 impl Style {
     pub fn to_richtext(&self, ui: &Ui, text: &str) -> RichText {
         let size = ui.style().text_styles.get(&TextStyle::Body).map_or(16.0, |f| f.size);
-        let mut text = RichText::new(text).line_height(Some((size * 1.3).round()));
+        let mut text = RichText::new(text).line_height(Some((size * 1.2).round())).extra_letter_spacing(cell_adjust(ui, size));
         let bold = egui::FontFamily::Name("bold".into());
         if let Some(level) = self.heading {
             text = text.family(bold.clone()).color(egui::Color32::WHITE);
@@ -734,6 +734,8 @@ impl CodeBlock {
                 let color = syntect_color_to_egui(v.0.foreground);
                 let italics = v.0.font_style.contains(syntect::highlighting::FontStyle::ITALIC);
                 let mut fmt = egui::TextFormat::simple(font.clone(), color);
+                fmt.extra_letter_spacing = cell_adjust(ui, font.size);
+                fmt.line_height = Some((font.size * 1.2).round());
                 fmt.italics = italics;
                 if unreal && (Some(color) == plain || color == egui::Color32::from_rgb(0xdc, 0xdc, 0xaa)) {
                     append_unreal(&mut job, v.1, &fmt);
@@ -1660,4 +1662,13 @@ pub fn open_target(ctx: &egui::Context, target: &str) {
         }
         None => ctx.open_url(egui::OpenUrl::new_tab(target)),
     }
+}
+
+pub fn cell_adjust(ui: &Ui, size: f32) -> f32 {
+    let font = egui::FontId::monospace(size);
+    let advance = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+    if advance <= 0.0 {
+        return 0.0;
+    }
+    advance.floor() - advance
 }
