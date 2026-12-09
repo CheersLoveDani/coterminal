@@ -84,8 +84,8 @@ fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = Some(egui::Color32::from_rgb(0xcc, 0xcc, 0xcc));
     visuals.panel_fill = egui::Color32::from_rgb(0x0c, 0x0c, 0x0c);
-    visuals.window_fill = egui::Color32::from_gray(0x16);
-    visuals.extreme_bg_color = egui::Color32::from_gray(0x16);
+    visuals.window_fill = egui::Color32::from_gray(0x14);
+    visuals.extreme_bg_color = egui::Color32::from_gray(0x12);
     visuals.hyperlink_color = egui::Color32::from_rgb(0x3b, 0x8e, 0xea);
     visuals.selection.bg_fill = egui::Color32::from_rgb(0x26, 0x4f, 0x78);
     visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;

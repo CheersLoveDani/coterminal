@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const BG: Color32 = Color32::from_gray(0x0c);
-const PANE_BG: Color32 = Color32::from_gray(0x0f);
+const PANE_BG: Color32 = Color32::from_gray(0x0c);
 const BORDER: Color32 = Color32::from_gray(0x2a);
 const FOCUS: Color32 = Color32::from_rgb(0x3b, 0x78, 0xff);
 const GAP: f32 = 4.0;
