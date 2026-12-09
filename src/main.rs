@@ -88,11 +88,13 @@ fn setup_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = egui::Color32::from_gray(0x16);
     visuals.hyperlink_color = egui::Color32::from_rgb(0x3b, 0x8e, 0xea);
     visuals.selection.bg_fill = egui::Color32::from_rgb(0x26, 0x4f, 0x78);
+    visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
         use egui::{FontFamily, FontId, TextStyle};
-        style.text_styles.insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Monospace, FontId::new(15.0, FontFamily::Monospace));
+        let body = 16.0;
+        style.text_styles.insert(TextStyle::Body, FontId::new(body, FontFamily::Proportional));
+        style.text_styles.insert(TextStyle::Monospace, FontId::new(body, FontFamily::Monospace));
         style.text_styles.insert(TextStyle::Small, FontId::new(12.5, FontFamily::Proportional));
         style.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
         style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));

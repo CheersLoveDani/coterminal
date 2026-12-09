@@ -179,8 +179,9 @@ pub struct Style {
 }
 
 impl Style {
-    pub fn to_richtext(&self, _ui: &Ui, text: &str) -> RichText {
-        let mut text = RichText::new(text);
+    pub fn to_richtext(&self, ui: &Ui, text: &str) -> RichText {
+        let size = ui.style().text_styles.get(&TextStyle::Body).map_or(16.0, |f| f.size);
+        let mut text = RichText::new(text).line_height(Some((size * 1.3).round()));
         let bold = egui::FontFamily::Name("bold".into());
         if let Some(level) = self.heading {
             text = text.family(bold.clone()).color(egui::Color32::WHITE);
