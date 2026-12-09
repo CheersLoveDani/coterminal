@@ -51,7 +51,14 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Text { text, files } => {
             bullet_row(ui, Color32::WHITE, |ui| {
-                CommonMarkViewer::new().show(ui, md, &linkify(text, cwd));
+                for (k, seg) in split_tables(text).into_iter().enumerate() {
+                    ui.push_id(k, |ui| match seg {
+                        Segment::Md(m) => {
+                            CommonMarkViewer::new().show(ui, md, &linkify(&m, cwd));
+                        }
+                        Segment::Table(rows) => table_ui(ui, &rows),
+                    });
+                }
                 if !files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for (path, img) in files {
@@ -543,4 +550,183 @@ pub fn cell_adjust(ui: &Ui) -> f32 {
     let font = egui::FontId::monospace(size);
     let advance = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
     if advance <= 0.0 { 0.0 } else { advance.floor() - advance }
+}
+
+enum Segment {
+    Md(String),
+    Table(Vec<Vec<String>>),
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    let mut in_code = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '`' => {
+                in_code = !in_code;
+                cur.push(c);
+            }
+            '|' if !in_code => cells.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur);
+    cells.into_iter().map(|c| c.trim().to_string()).collect()
+}
+
+fn is_separator(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn split_tables(text: &str) -> Vec<Segment> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = Vec::new();
+    let mut md = String::new();
+    let mut fenced = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        let starts = !fenced && line.trim_start().starts_with('|') && lines.get(i + 1).is_some_and(|n| is_separator(n));
+        if !starts {
+            md.push_str(line);
+            i += 1;
+            continue;
+        }
+        if !md.trim().is_empty() {
+            out.push(Segment::Md(std::mem::take(&mut md)));
+        }
+        md.clear();
+        let mut rows = vec![table_cells(line)];
+        i += 2;
+        while i < lines.len() && lines[i].trim_start().starts_with('|') {
+            rows.push(table_cells(lines[i]));
+            i += 1;
+        }
+        out.push(Segment::Table(rows));
+    }
+    if !md.trim().is_empty() {
+        out.push(Segment::Md(md));
+    }
+    out
+}
+
+fn plain_cell(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('[') {
+        let Some(mid) = rest[start..].find("](") else { break };
+        let Some(end) = rest[start + mid..].find(')') else { break };
+        out.push_str(&rest[..start]);
+        out.push_str(&rest[start + 1..start + mid]);
+        rest = &rest[start + mid + end + 1..];
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace("__", "").replace('`', "").replace("<br>", " ").replace("<br/>", " ")
+}
+
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word.to_string();
+        while word.chars().count() > width {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            let head: String = word.chars().take(width).collect();
+            word = word.chars().skip(width).collect();
+            lines.push(head);
+        }
+        let need = if cur.is_empty() { word.chars().count() } else { cur.chars().count() + 1 + word.chars().count() };
+        if need > width && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&word);
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| (0..cols).map(|c| plain_cell(r.get(c).map(String::as_str).unwrap_or(""))).collect())
+        .collect();
+    let mut widths: Vec<usize> = (0..cols).map(|c| cells.iter().map(|r| r[c].chars().count()).max().unwrap_or(0).max(1)).collect();
+    let cell_px = 9.0;
+    let avail = ((ui.available_width() - 4.0) / cell_px).floor() as usize;
+    let chrome = cols * 3 + 1;
+    let budget = avail.saturating_sub(chrome).max(cols * 4);
+    while widths.iter().sum::<usize>() > budget {
+        let (k, &w) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
+        if w <= 4 {
+            break;
+        }
+        widths[k] = w - 1;
+    }
+    let border = |l: char, m: char, r: char| -> String {
+        let mut s = String::new();
+        s.push(l);
+        for (k, w) in widths.iter().enumerate() {
+            s.push_str(&"─".repeat(w + 2));
+            s.push(if k + 1 == cols { r } else { m });
+        }
+        s.push('\n');
+        s
+    };
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size;
+    let adj = cell_adjust(ui);
+    let fmt = |family: egui::FontFamily, color: Color32| egui::TextFormat {
+        extra_letter_spacing: adj,
+        line_height: Some(19.0),
+        ..egui::TextFormat::simple(egui::FontId::new(size, family), color)
+    };
+    let line_color = Color32::from_gray(0x6a);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.append(&border('┌', '┬', '┐'), 0.0, fmt(egui::FontFamily::Monospace, line_color));
+    for (ri, row) in cells.iter().enumerate() {
+        let wrapped: Vec<Vec<String>> = row.iter().zip(&widths).map(|(c, w)| wrap_cell(c, *w)).collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for li in 0..height {
+            job.append("│", 0.0, fmt(egui::FontFamily::Monospace, line_color));
+            for (ci, w) in widths.iter().enumerate() {
+                let text = wrapped[ci].get(li).cloned().unwrap_or_default();
+                let pad = w.saturating_sub(text.chars().count());
+                let family = if ri == 0 { egui::FontFamily::Name("bold".into()) } else { egui::FontFamily::Monospace };
+                let color = if ri == 0 { Color32::WHITE } else { Color32::from_gray(0xcc) };
+                job.append(&format!(" {text}{} ", " ".repeat(pad)), 0.0, fmt(family, color));
+                job.append("│", 0.0, fmt(egui::FontFamily::Monospace, line_color));
+            }
+            job.append("\n", 0.0, fmt(egui::FontFamily::Monospace, line_color));
+        }
+        if ri + 1 < cells.len() {
+            job.append(&border('├', '┼', '┤'), 0.0, fmt(egui::FontFamily::Monospace, line_color));
+        }
+    }
+    let bottom = border('└', '┴', '┘');
+    job.append(bottom.trim_end(), 0.0, fmt(egui::FontFamily::Monospace, line_color));
+    ui.add(egui::Label::new(job).extend());
 }

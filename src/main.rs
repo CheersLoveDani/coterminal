@@ -36,7 +36,7 @@ fn setup_style(ctx: &egui::Context) {
     let mut load = |name: &str, file: &str| -> bool {
         match std::fs::read(font_dir.join(file)) {
             Ok(bytes) => {
-                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes).tweak(light_hinting())));
                 true
             }
             Err(_) => false,
@@ -70,7 +70,7 @@ fn setup_style(ctx: &egui::Context) {
     if emoji {
         monos.push("emoji".into());
     }
-    fonts.font_data.insert("bold".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Bold.ttf"))));
+    fonts.font_data.insert("bold".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Bold.ttf")).tweak(light_hinting())));
     let mut bold = vec!["bold".to_string()];
     if sym {
         bold.push("sym".into());
@@ -102,4 +102,16 @@ fn setup_style(ctx: &egui::Context) {
         style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
         style.spacing.scroll.floating = true;
     });
+}
+
+fn light_hinting() -> egui::FontTweak {
+    egui::FontTweak {
+        hinting: Some(true),
+        hinting_target: egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting {
+            light: true,
+            symmetric_rendering: true,
+            preserve_linear_metrics: true,
+        }),
+        ..Default::default()
+    }
 }
