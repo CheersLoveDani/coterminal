@@ -1,9 +1,10 @@
-use crate::session::{Img, PermissionRequest, Session, Status};
+use crate::session::{Img, PastSession, PermissionRequest, Session, Status, list_sessions};
 use crate::view::{self, ACCENT, BASH, DIM, RED};
 use egui::{Color32, Frame, Key, Margin, Modifiers, RichText, Sense, Ui, vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::{Value, json};
 use std::path::Path;
+
 
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
 const LOCAL_COMMANDS: [(&str, &str); 12] = [
@@ -33,6 +34,9 @@ pub struct InputState {
     pub picker_sel: Option<usize>,
     pub color: Option<Color32>,
     pub pending_send: Option<String>,
+    pub resume_list: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<PastSession>>>>>,
+    pub resume_filter: String,
+    pub resume_sel: usize,
     pub help: bool,
     pub files: Option<Vec<String>>,
     pub card_sel: usize,
@@ -45,6 +49,7 @@ pub struct InputState {
 pub enum FooterAction {
     Clear,
     Resume,
+    ResumeId(String),
     Stop,
 }
 
@@ -213,6 +218,9 @@ fn body(
         model_picker(ui, inp, session);
         return None;
     }
+    if inp.resume_list.is_some() {
+        return resume_picker(ui, inp, session.session_id.as_deref());
+    }
     if inp.help {
         help_panel(ui);
     }
@@ -368,7 +376,8 @@ fn body(
         let (name, arg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
         match name {
             "clear" | "new" => action = Some(FooterAction::Clear),
-            "resume" => action = Some(FooterAction::Resume),
+            "resume" | "continue" if !arg.is_empty() => action = Some(FooterAction::ResumeId(arg.to_string())),
+            "resume" | "continue" => open_resume_picker(inp, &session.cwd, ui.ctx()),
             "exit" | "quit" => action = Some(FooterAction::Stop),
             "verbose" => inp.verbose = !inp.verbose,
             "help" => inp.help = !inp.help,
@@ -508,6 +517,7 @@ fn help_panel(ui: &mut Ui) {
         ("Alt+↑ / Alt+↓", "pane above / below"),
         ("Up / Down", "message history"),
         ("/  @  !", "commands, file mention, shell command"),
+        ("/resume", "pick a past conversation"),
         ("Ctrl+V / drop", "attach image"),
     ];
     Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
@@ -599,6 +609,124 @@ fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
         inp.model_picker = false;
         inp.picker_sel = None;
     }
+}
+
+pub fn open_resume_picker(inp: &mut InputState, cwd: &Path, ctx: &egui::Context) {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    inp.resume_list = Some(slot.clone());
+    inp.resume_filter.clear();
+    inp.resume_sel = 0;
+    let cwd = cwd.to_path_buf();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let list = list_sessions(&cwd, 80);
+        *slot.lock().unwrap() = Some(list);
+        ctx.request_repaint();
+    });
+}
+
+fn ago(t: std::time::SystemTime) -> String {
+    let secs = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -> Option<FooterAction> {
+    let slot = inp.resume_list.clone()?;
+    let guard = slot.lock().unwrap();
+    let Some(all) = guard.as_ref() else {
+        drop(guard);
+        Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(8)).corner_radius(4).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Loading past conversations…").small().color(DIM));
+        });
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            inp.resume_list = None;
+        }
+        return None;
+    };
+    let q = inp.resume_filter.to_lowercase();
+    let shown: Vec<&PastSession> = all
+        .iter()
+        .filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.prompt.to_lowercase().contains(&q) || s.id.starts_with(&q))
+        .take(12)
+        .collect();
+    let n = shown.len();
+    let mut sel = inp.resume_sel.min(n.saturating_sub(1));
+    let mut chosen: Option<String> = None;
+    let mut close = false;
+    ui.input_mut(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Text(t) => inp.resume_filter.push_str(t),
+                egui::Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                    inp.resume_filter.pop();
+                }
+                _ => {}
+            }
+        }
+        i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+        if i.consume_key(Modifiers::NONE, Key::ArrowDown) && n > 0 {
+            sel = (sel + 1) % n;
+        }
+        if i.consume_key(Modifiers::NONE, Key::ArrowUp) && n > 0 {
+            sel = (sel + n - 1) % n;
+        }
+        if i.consume_key(Modifiers::NONE, Key::Enter) && n > 0 {
+            chosen = Some(shown[sel].id.clone());
+        }
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            close = true;
+        }
+    });
+    Frame::new()
+        .fill(Color32::from_gray(0x18))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Resume a conversation").strong());
+            let filter = if inp.resume_filter.is_empty() { "type to search".to_string() } else { format!("search: {}", inp.resume_filter) };
+            ui.label(RichText::new(format!("{filter} · ↑↓ · enter to resume · esc to close")).small().color(DIM));
+            if n == 0 {
+                ui.label(RichText::new("No matching conversations in this folder").small().color(DIM));
+            }
+            for (k, s) in shown.iter().enumerate() {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                let resp = ui.interact(rect, ui.make_persistent_id(("resume_row", &s.id)), Sense::click());
+                if resp.hovered() {
+                    sel = k;
+                }
+                if k == sel {
+                    ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                }
+                let is_current = Some(s.id.as_str()) == current;
+                let head = if s.title.is_empty() { s.prompt.clone() } else { s.title.clone() };
+                let head = format!("{}{}", if is_current { "● " } else { "" }, head);
+                let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xd0) };
+                let p = ui.painter().with_clip_rect(rect);
+                p.text(rect.left_top() + vec2(6.0, 2.0), egui::Align2::LEFT_TOP, head, egui::FontId::proportional(13.5), color);
+                let sub = format!("{} · {} KB · {}", ago(s.modified), s.size / 1024, s.prompt.chars().take(140).collect::<String>());
+                p.text(rect.left_top() + vec2(6.0, 18.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.5), DIM);
+                if resp.clicked_by(egui::PointerButton::Primary) {
+                    chosen = Some(s.id.clone());
+                }
+            }
+        });
+    drop(guard);
+    inp.resume_sel = sel;
+    if close {
+        inp.resume_list = None;
+        return None;
+    }
+    let id = chosen?;
+    inp.resume_list = None;
+    Some(FooterAction::ResumeId(id))
 }
 
 fn card_frame(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {

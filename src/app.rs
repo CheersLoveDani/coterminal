@@ -126,6 +126,7 @@ enum Badge {
 
 enum PaneAction {
     Focus,
+    ResumeId(String),
     Start { resume: bool },
     ToggleZoom,
     Stop,
@@ -529,6 +530,10 @@ impl App {
                 tab.focused = i;
                 self.focus_input = true;
             }
+            PaneAction::ResumeId(id) => {
+                tab.panes[i].saved_id = Some(id);
+                self.apply(i, PaneAction::Start { resume: true }, ctx);
+            }
             PaneAction::Start { resume } => {
                 let pane = &mut tab.panes[i];
                 let id = if resume { pane.saved_id.clone().filter(|id| transcript_exists(id)) } else { None };
@@ -578,6 +583,7 @@ impl App {
         let zoomed = tab.zoomed == Some(i);
         let tab_label = format!("{}-{}", tab_index + 1, tab.cfg.name.replace(' ', ""));
         let tab_id = tab.cfg.id;
+        let tab_cwd = tab.cfg.cwd.clone();
         let pane = &mut tab.panes[i];
         let tint = pane.inp.color.filter(|_| pane.session.is_some());
         let stroke = match (focused, tint) {
@@ -608,6 +614,11 @@ impl App {
                 let btn_rect = Rect::from_center_size(body.center() + vec2(0.0, 16.0), vec2(200.0, 24.0));
                 let r = ui.put(btn_rect, egui::Button::new(RichText::new("↻ resume last session").small()));
                 resumed = r.clicked();
+            }
+            let browse_rect = Rect::from_center_size(body.center() + vec2(0.0, if pane.saved_id.is_some() { 46.0 } else { 16.0 }), vec2(200.0, 24.0));
+            if ui.put(browse_rect, egui::Button::new(RichText::new("☰ browse conversations…").small())).clicked() {
+                footer::open_resume_picker(&mut pane.inp, &tab_cwd, ui.ctx());
+                return Some(PaneAction::Start { resume: false });
             }
             let enter = focused && ui.input(|inp| inp.key_pressed(Key::Enter));
             if resumed {
@@ -667,6 +678,7 @@ impl App {
         match fa {
             Some(FooterAction::Clear) => Some(PaneAction::Start { resume: false }),
             Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
+            Some(FooterAction::ResumeId(id)) => Some(PaneAction::ResumeId(id)),
             Some(FooterAction::Stop) => Some(PaneAction::Stop),
             None => overlay,
         }

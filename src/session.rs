@@ -756,6 +756,94 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone)]
+pub struct PastSession {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub modified: std::time::SystemTime,
+    pub size: u64,
+}
+
+pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
+    let slug: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    Some(dirs::home_dir()?.join(".claude").join("projects").join(slug))
+}
+
+pub fn list_sessions(cwd: &Path, limit: usize) -> Vec<PastSession> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(dir) = project_dir(cwd) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut files: Vec<(PathBuf, std::fs::Metadata)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        .collect();
+    files.sort_by_key(|(_, m)| std::cmp::Reverse(m.modified().ok()));
+    let mut out = Vec::new();
+    for (path, meta) in files {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(mut f) = std::fs::File::open(&path) else { continue };
+        let len = meta.len();
+        let mut head = vec![0u8; len.min(262_144) as usize];
+        if f.read_exact(&mut head).is_err() {
+            continue;
+        }
+        let mut tail = Vec::new();
+        if len > 262_144 {
+            let start = len.saturating_sub(262_144).max(262_144);
+            if f.seek(SeekFrom::Start(start)).is_ok() {
+                let _ = f.read_to_end(&mut tail);
+            }
+        }
+        let mut prompt = String::new();
+        let mut ai_title = String::new();
+        let mut custom_title = String::new();
+        for chunk in [&head, &tail] {
+            for line in String::from_utf8_lossy(chunk).lines() {
+                if line.contains("\"aiTitle\"") || line.contains("\"customTitle\"") {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if let Some(t) = v.get("aiTitle").and_then(Value::as_str) {
+                            ai_title = t.to_string();
+                        }
+                        if let Some(t) = v.get("customTitle").and_then(Value::as_str) {
+                            custom_title = t.to_string();
+                        }
+                    }
+                }
+                if prompt.is_empty() && line.starts_with("{\"") && line.contains("\"type\":\"user\"") {
+                    let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                    if v.get("isMeta").and_then(Value::as_bool) == Some(true) || v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    let text = match v.pointer("/message/content") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(a)) => a
+                            .iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        _ => String::new(),
+                    };
+                    if !text.trim().is_empty() && !is_internal_user_text(&text) {
+                        prompt = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    }
+                }
+            }
+        }
+        if prompt.is_empty() && ai_title.is_empty() && custom_title.is_empty() {
+            continue;
+        }
+        let id = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let title = if !custom_title.is_empty() { custom_title } else { ai_title };
+        out.push(PastSession { id, title, prompt, modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH), size: len });
+    }
+    out
+}
+
 pub fn transcript_exists(id: &str) -> bool {
     let Some(home) = dirs::home_dir() else { return false };
     let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return false };
@@ -864,4 +952,19 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
         let _ = tx.send(Incoming::Exited);
         ctx.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn list_tsic_sessions() {
+        let cwd = std::path::Path::new(r"C:\Users\Administrator\Documents\Unreal Projects\TSIC");
+        let t = std::time::Instant::now();
+        let list = super::list_sessions(cwd, 80);
+        println!("{} sessions in {:?}", list.len(), t.elapsed());
+        for s in list.iter().take(8) {
+            println!("{} | {} | {}", &s.id[..8], s.title, s.prompt.chars().take(80).collect::<String>());
+        }
+    }
 }
