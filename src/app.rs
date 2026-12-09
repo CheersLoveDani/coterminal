@@ -29,6 +29,8 @@ struct TabConfig {
     color: [u8; 3],
     cwd: PathBuf,
     sessions: Vec<Option<String>>,
+    #[serde(default)]
+    history: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +69,7 @@ fn new_tab_config(cwd: &std::path::Path, index: usize) -> TabConfig {
         color: PALETTE[index % PALETTE.len()],
         cwd: cwd.to_path_buf(),
         sessions: vec![None; 4],
+        history: Vec::new(),
     }
 }
 
@@ -510,7 +513,20 @@ impl App {
             }
             let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", self.tabs[self.active].cfg.id, i)));
             child.set_clip_rect(rect);
-            if let Some(a) = self.pane_ui(&mut child, i, rect) {
+            let tab = &mut self.tabs[self.active];
+            let before = (tab.cfg.history.len(), tab.cfg.history.last().cloned());
+            std::mem::swap(&mut tab.panes[i].inp.history, &mut tab.cfg.history);
+            let action = self.pane_ui(&mut child, i, rect);
+            let tab = &mut self.tabs[self.active];
+            std::mem::swap(&mut tab.panes[i].inp.history, &mut tab.cfg.history);
+            if tab.cfg.history.len() > 500 {
+                let extra = tab.cfg.history.len() - 500;
+                tab.cfg.history.drain(..extra);
+            }
+            if (tab.cfg.history.len(), tab.cfg.history.last().cloned()) != before {
+                self.dirty = true;
+            }
+            if let Some(a) = action {
                 actions.push((i, a));
             }
         }
