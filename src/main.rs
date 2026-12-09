@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod dwrite;
 mod footer;
 mod session;
 mod view;
@@ -80,6 +81,8 @@ fn setup_style(ctx: &egui::Context) {
     }
     fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
+    let native = std::env::var_os("CLAUDE_GRID_EGUI_TEXT").is_none();
+    let rasterizer = if native { dwrite::rasterizer() } else { None };
 
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = Some(egui::Color32::from_rgb(0xcc, 0xcc, 0xcc));
@@ -88,7 +91,14 @@ fn setup_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = egui::Color32::from_gray(0x12);
     visuals.hyperlink_color = egui::Color32::from_rgb(0x3b, 0x8e, 0xea);
     visuals.selection.bg_fill = egui::Color32::from_rgb(0x26, 0x4f, 0x78);
-    visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(0.72);
+    visuals.text_options.color_transfer_function = if rasterizer.is_some() {
+        egui::epaint::FontColorTransferFunction::Off
+    } else {
+        egui::epaint::FontColorTransferFunction::Gamma(0.72)
+    };
+    if let Some(r) = rasterizer {
+        ctx.add_glyph_rasterizer(r);
+    }
     visuals.text_options.subpixel_binning = false;
     visuals.text_options.font_hinting = false;
     ctx.set_visuals(visuals);
