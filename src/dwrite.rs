@@ -22,20 +22,20 @@ const GAMMA_RATIOS: [[f32; 4]; 13] = [
     [0.2031, -1.3864, 1.9851, -0.3501],
 ];
 
-const TEXT_COLOR: [f32; 3] = [0.8, 0.8, 0.8];
-
 struct Engine {
     factory: IDWriteFactory2,
     regular: IDWriteFontFace,
     bold: IDWriteFontFace,
     units_per_em: f32,
-    table: [u8; 256],
+    gamma: f32,
+    contrast: f32,
 }
 
 unsafe impl Send for Engine {}
 
 pub fn rasterizer() -> Option<GlyphRasterizer> {
     let engine = unsafe { Engine::new() }.ok()?;
+    egui_wgpu::set_text_gamma(gamma_ratios(engine.gamma), engine.contrast);
     let engine = Arc::new(Mutex::new(engine));
     let rasterizer = GlyphRasterizer::new("claude_grid::dwrite", move |req: &GlyphRasterizerRequest<'_>| {
         let engine = engine.lock().ok()?;
@@ -50,22 +50,6 @@ fn gamma_ratios(gamma: f32) -> [f32; 4] {
     let norm13 = (0x10000 as f64 / (255.0 * 255.0) * 4.0) as f32;
     let norm24 = (0x100 as f64 / 255.0 * 4.0) as f32;
     [norm13 * r[0] / 4.0, norm24 * r[1] / 4.0, norm13 * r[2] / 4.0, norm24 * r[3] / 4.0]
-}
-
-fn correction_table(gamma: f32, grayscale_contrast: f32) -> [u8; 256] {
-    let g = gamma_ratios(gamma);
-    let [r, gr, b] = TEXT_COLOR;
-    let luma = r * 0.30 + gr * 0.59 + b * 0.11;
-    let k = grayscale_contrast * (3.0 - 4.0 * luma).clamp(0.0, 1.0);
-    let f = r * 0.25 + gr * 0.5 + b * 0.25;
-    let mut table = [0u8; 256];
-    for (i, out) in table.iter_mut().enumerate() {
-        let a = i as f32 / 255.0;
-        let a = a * (k + 1.0) / (a * k + 1.0);
-        let a = a + a * (1.0 - a) * ((g[0] * f + g[1]) * a + (g[2] * f + g[3]));
-        *out = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    table
 }
 
 impl Engine {
@@ -94,7 +78,7 @@ impl Engine {
             let gamma = params.GetGamma();
             let contrast = params.cast::<IDWriteRenderingParams1>().map(|p| p.GetGrayscaleEnhancedContrast()).unwrap_or(1.0);
 
-            Ok(Self { factory, regular, bold, units_per_em: metrics.designUnitsPerEm as f32, table: correction_table(gamma, contrast) })
+            Ok(Self { factory, regular, bold, units_per_em: metrics.designUnitsPerEm as f32, gamma, contrast })
         }
     }
 
@@ -152,7 +136,7 @@ impl Engine {
             }
             let mut alpha = vec![0u8; width * height];
             analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, &mut alpha).ok()?;
-            let pixels = alpha.iter().map(|&a| Color32::from_white_alpha(self.table[a as usize])).collect();
+            let pixels = alpha.iter().map(|&a| Color32::from_white_alpha(a)).collect();
             Some(RasterizedGlyph {
                 bitmap: GlyphBitmap {
                     image: ColorImage::new([width, height], pixels),

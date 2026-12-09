@@ -8,6 +8,7 @@ arboard = "3"
 base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = "0.38"
+egui-wgpu = "0.38"
 egui = "0.38"
 egui_commonmark = { version = "0.27", features = ["better_syntax_highlighting"] }
 egui_extras = { version = "0.38", features = ["all_loaders"] }
@@ -20,3 +21,5 @@ windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_F
 
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
+
