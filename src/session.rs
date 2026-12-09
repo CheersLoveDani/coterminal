@@ -79,8 +79,15 @@ pub struct CommandInfo {
 #[derive(Clone)]
 pub struct ModelInfo {
     pub value: String,
+    pub resolved: String,
     pub display: String,
     pub description: String,
+}
+
+#[derive(Clone)]
+pub struct McpServer {
+    pub name: String,
+    pub status: String,
 }
 
 pub struct PermissionRequest {
@@ -117,6 +124,10 @@ pub struct Session {
     pub commands: Vec<CommandInfo>,
     pub models: Vec<ModelInfo>,
     pub agents: Vec<String>,
+    pub mcp_servers: Vec<McpServer>,
+    pub terminal_only: Vec<String>,
+    pub model_choice: Option<String>,
+    pub activity: Option<String>,
     pub permission_mode: String,
     pub pending: VecDeque<PermissionRequest>,
     pub out_tokens: usize,
@@ -151,6 +162,10 @@ impl Session {
             commands: Vec::new(),
             models: Vec::new(),
             agents: Vec::new(),
+            mcp_servers: Vec::new(),
+            terminal_only: Vec::new(),
+            model_choice: None,
+            activity: None,
             permission_mode: "default".into(),
             pending: VecDeque::new(),
             out_tokens: 0,
@@ -301,6 +316,18 @@ impl Session {
                         if let Some(m) = v.get("permissionMode").and_then(Value::as_str) {
                             self.permission_mode = m.to_string();
                         }
+                        if let Some(list) = v.get("mcp_servers").and_then(Value::as_array) {
+                            self.mcp_servers = list
+                                .iter()
+                                .map(|m| McpServer {
+                                    name: m.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                    status: m.get("status").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                })
+                                .collect();
+                        }
+                        if let Some(list) = v.get("terminal_slash_commands").and_then(Value::as_array) {
+                            self.terminal_only = list.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                        }
                         if let Some(a) = v.get("agents").and_then(Value::as_array) {
                             self.agents = a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
                         }
@@ -312,6 +339,12 @@ impl Session {
                                     .map(|n| CommandInfo { name: n.to_string(), description: String::new(), hint: String::new() })
                                     .collect();
                             }
+                        }
+                    }
+                    Some("status") => {
+                        self.activity = v.get("status").and_then(Value::as_str).map(str::to_string);
+                        if let Some(err) = v.get("compact_error").and_then(Value::as_str) {
+                            self.entries.push(Entry::Info(format!("Compact failed: {err}")));
                         }
                     }
                     Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
@@ -524,8 +557,39 @@ impl Session {
 
     pub fn set_model(&mut self, model: &str) {
         self.control(json!({"subtype": "set_model", "model": model}));
-        self.model = Some(model.to_string());
-        self.entries.push(Entry::Info(format!("Model set to {model}")));
+        let info = self.models.iter().find(|m| m.value == model).cloned();
+        let resolved = info.as_ref().map(|m| m.resolved.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| model.to_string());
+        let display = info.map(|m| m.display).unwrap_or_else(|| model.to_string());
+        self.model = Some(resolved);
+        self.model_choice = Some(model.to_string());
+        self.entries.push(Entry::Info(format!("Model set to {display}")));
+    }
+
+    pub fn current_model_value(&self) -> Option<String> {
+        if let Some(c) = &self.model_choice {
+            return Some(c.clone());
+        }
+        let current = self.model.as_deref()?;
+        self.models
+            .iter()
+            .find(|m| m.value == current)
+            .or_else(|| self.models.iter().find(|m| m.value != "default" && m.resolved == current))
+            .or_else(|| self.models.iter().find(|m| m.resolved == current))
+            .map(|m| m.value.clone())
+    }
+
+    pub fn current_model_display(&self) -> String {
+        let value = self.current_model_value();
+        self.models
+            .iter()
+            .find(|m| Some(&m.value) == value.as_ref())
+            .map(|m| m.display.clone())
+            .or_else(|| self.model.clone())
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    pub fn info(&mut self, text: String) {
+        self.entries.push(Entry::Info(text));
     }
 
     fn control(&mut self, request: Value) {
@@ -591,6 +655,7 @@ impl Session {
                 .iter()
                 .map(|m| ModelInfo {
                     value: m.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    resolved: m.get("resolvedModel").and_then(Value::as_str).unwrap_or_default().to_string(),
                     display: m.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
                     description: m.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
                 })

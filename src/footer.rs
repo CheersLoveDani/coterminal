@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
-const LOCAL_COMMANDS: [(&str, &str); 6] = [
+const LOCAL_COMMANDS: [(&str, &str); 10] = [
+    ("status", "Model, mode, folder, session and MCP servers"),
+    ("mcp", "MCP servers and their connection state"),
+    ("agents", "List the available subagents"),
+    ("permissions", "Cycle permission mode (Shift+Tab)"),
     ("clear", "Start a fresh conversation in this pane"),
     ("model", "Switch model (Alt+P)"),
     ("resume", "Restart this pane on its last session"),
@@ -24,6 +28,7 @@ pub struct InputState {
     pub popup_dismissed_for: Option<String>,
     pub verbose: bool,
     pub model_picker: bool,
+    pub picker_sel: Option<usize>,
     pub help: bool,
     pub files: Option<Vec<String>>,
     pub card_sel: usize,
@@ -188,6 +193,7 @@ fn body(
 
     if inp.model_picker {
         model_picker(ui, inp, session);
+        return None;
     }
     if inp.help {
         help_panel(ui);
@@ -339,8 +345,42 @@ fn body(
             "exit" | "quit" => action = Some(FooterAction::Stop),
             "verbose" => inp.verbose = !inp.verbose,
             "help" => inp.help = !inp.help,
-            "model" if arg.is_empty() => inp.model_picker = true,
+            "model" if arg.is_empty() => {
+                inp.model_picker = true;
+                inp.picker_sel = None;
+            }
             "model" => session.set_model(arg),
+            "status" => {
+                let text = format!(
+                    "Status\n  model: {}\n  mode: {}\n  folder: {}\n  session: {}\n  MCP: {}",
+                    session.current_model_display(),
+                    session.permission_mode,
+                    session.cwd.display(),
+                    session.session_id.clone().unwrap_or_default(),
+                    session.mcp_servers.iter().map(|m| format!("{} ({})", m.name, m.status)).collect::<Vec<_>>().join(", ")
+                );
+                session.info(text);
+            }
+            "mcp" => {
+                let mut text = format!("{} MCP servers", session.mcp_servers.len());
+                for m in &session.mcp_servers {
+                    let mark = if m.status == "connected" { "✔" } else { "…" };
+                    text.push_str(&format!("\n  {mark} {}  {}", m.name, m.status));
+                }
+                session.info(text);
+            }
+            "agents" => {
+                let text = format!("Available agents\n  {}", session.agents.join("\n  "));
+                session.info(text);
+            }
+            "permissions" | "mode" => {
+                cycle_mode(session);
+                let m = session.permission_mode.clone();
+                session.info(format!("Permission mode: {m}"));
+            }
+            _ if session.terminal_only.iter().any(|t| t == name) => {
+                session.info(format!("/{name} only works in the terminal version of Claude Code"));
+            }
             _ => session.send(text, std::mem::take(attachments)),
         }
         return action;
@@ -395,7 +435,11 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
                     session.out_tokens.to_string()
                 };
                 let queued = if session.queued > 0 { format!(" · {} queued", session.queued) } else { String::new() };
-                ui.label(RichText::new(format!("Working… ({secs}s · ↓ {tokens} tokens{queued} · esc to interrupt)")).small().color(ACCENT));
+                let verb = match session.activity.as_deref() {
+                    Some("compacting") => "Compacting conversation…",
+                    _ => "Working…",
+                };
+                ui.label(RichText::new(format!("{verb} ({secs}s · ↓ {tokens} tokens{queued} · esc to interrupt)")).small().color(ACCENT));
             }
             Status::Starting => {
                 ui.label(RichText::new("starting…").small().color(DIM));
@@ -441,27 +485,81 @@ fn help_panel(ui: &mut Ui) {
 }
 
 fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
+    let current = session.current_model_value();
+    if inp.picker_sel.is_none() {
+        inp.picker_sel = Some(session.models.iter().position(|m| Some(&m.value) == current.as_ref()).unwrap_or(0));
+    }
+    let n = session.models.len();
+    let mut sel = inp.picker_sel.unwrap_or(0).min(n.saturating_sub(1));
     let mut chosen = None;
-    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("Select model  (esc to close)").strong().small());
-        if session.models.is_empty() {
-            ui.label(RichText::new("No model list yet").small().color(DIM));
+    let mut close = false;
+    ui.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::ArrowDown) && n > 0 {
+            sel = (sel + 1) % n;
         }
-        for m in &session.models {
-            let current = session.model.as_deref() == Some(m.value.as_str());
-            let text = format!("{} {}  ·  {}", if current { "✔" } else { " " }, m.display, m.description);
-            if ui.add(egui::Label::new(RichText::new(text).monospace().small()).truncate().sense(Sense::click())).clicked() {
-                chosen = Some(m.value.clone());
+        if i.consume_key(Modifiers::NONE, Key::ArrowUp) && n > 0 {
+            sel = (sel + n - 1) % n;
+        }
+        if i.consume_key(Modifiers::NONE, Key::Enter) && n > 0 {
+            chosen = Some(sel);
+        }
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            close = true;
+        }
+        let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        for (k, key) in nums.iter().enumerate() {
+            if k < n && i.consume_key(Modifiers::NONE, *key) {
+                chosen = Some(k);
             }
         }
     });
-    if let Some(m) = chosen {
-        session.set_model(&m);
-        inp.model_picker = false;
+    Frame::new()
+        .fill(Color32::from_gray(0x18))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("Select model · current: {}", session.current_model_display())).strong());
+            ui.label(RichText::new("↑↓ or number to pick · enter to confirm · esc to close").small().color(DIM));
+            if session.models.is_empty() {
+                ui.label(RichText::new("Model list not loaded yet").small().color(DIM));
+            }
+            for (k, m) in session.models.iter().enumerate() {
+                let is_current = Some(&m.value) == current.as_ref();
+                let row_h = 20.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+                let resp = ui.interact(rect, ui.make_persistent_id(("model_row", k)), Sense::click());
+                if resp.hovered() {
+                    sel = k;
+                }
+                if k == sel {
+                    ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                }
+                let check = if is_current { "✔" } else { " " };
+                let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xc8) };
+                let text = format!("{} {}. {}", check, k + 1, m.display);
+                let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(13.5), color);
+                let desc_x = rect.left() + 6.0 + galley.size().x + 14.0;
+                ui.painter().galley(egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                let desc = ui.painter().layout_no_wrap(m.description.clone(), egui::FontId::proportional(12.0), DIM);
+                let clip = egui::Rect::from_min_max(egui::pos2(desc_x, rect.top()), rect.max);
+                ui.painter().with_clip_rect(clip).galley(egui::pos2(desc_x, rect.center().y - desc.size().y / 2.0), desc, DIM);
+                if resp.clicked_by(egui::PointerButton::Primary) {
+                    chosen = Some(k);
+                }
+            }
+        });
+    inp.picker_sel = Some(sel);
+    if let Some(k) = chosen {
+        if let Some(m) = session.models.get(k).cloned() {
+            session.set_model(&m.value);
+        }
+        close = true;
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if close {
         inp.model_picker = false;
+        inp.picker_sel = None;
     }
 }
 
