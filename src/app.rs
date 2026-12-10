@@ -45,23 +45,7 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let docs = dirs::document_dir().unwrap_or_default();
-        let tsic = docs.join("Unreal Projects").join("TSIC");
-        let defaults = [
-            ("TSIC", tsic.clone()),
-            ("TSIC", tsic.clone()),
-            ("TSIC", tsic.clone()),
-            ("Def Editor", docs.join("Projects").join("tsic-definition-editor")),
-            ("Level Editor", docs.join("Unreal Projects").join("LevelEditor")),
-            ("CCTV", docs.join("Projects").join("cctv")),
-            ("Stream Thing", docs.join("Projects").join("stream-thing")),
-        ];
-        let tabs = defaults
-            .iter()
-            .enumerate()
-            .map(|(i, (name, dir))| TabConfig { name: name.to_string(), ..new_tab_config(dir, i) })
-            .collect();
-        Self { tabs, active: 0, claude_args: vec!["--dangerously-skip-permissions".into()] }
+        Self { tabs: Vec::new(), active: 0, claude_args: vec!["--dangerously-skip-permissions".into()] }
     }
 }
 
@@ -193,11 +177,8 @@ impl App {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let mut tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
-        if tabs.is_empty() {
-            tabs = Config::default().tabs.into_iter().map(Tab::new).collect();
-        }
-        let active = cfg.active.min(tabs.len() - 1);
+        let tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
+        let active = cfg.active.min(tabs.len().saturating_sub(1));
         Self {
             tabs,
             active,
@@ -292,6 +273,9 @@ impl App {
         if new_tab {
             self.add_tab();
         }
+        if self.tabs.is_empty() {
+            return;
+        }
         if let Some(d) = jump {
             self.active = if d == 8 { self.tabs.len() - 1 } else { d.min(self.tabs.len() - 1) };
             self.focus_input = true;
@@ -359,7 +343,7 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        let tab = &mut self.tabs[self.active];
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let target = pos
             .and_then(|p| pane_rects.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
             .unwrap_or(tab.focused);
@@ -512,10 +496,7 @@ impl App {
         }
         if let Some(i) = close {
             self.tabs.remove(i);
-            if self.tabs.is_empty() {
-                self.tabs.push(Tab::new(Config::default().tabs.remove(0)));
-            }
-            self.active = self.active.min(self.tabs.len() - 1);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
             if i < self.active {
                 self.active -= 1;
             }
@@ -641,6 +622,10 @@ impl App {
 
     fn grid(&mut self, ui: &mut Ui) -> Vec<(usize, Rect)> {
         let area = ui.available_rect_before_wrap();
+        if self.tabs.is_empty() {
+            self.empty_state(ui, area);
+            return Vec::new();
+        }
         let tab = &self.tabs[self.active];
         let rects: Vec<(usize, Rect)> = match tab.zoomed {
             Some(z) => vec![(z, area)],
@@ -692,6 +677,23 @@ impl App {
             self.apply(i, action, ui.ctx());
         }
         rects
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui, area: Rect) {
+        let resp = ui.interact(area, ui.scope_id().with("empty_add_tab"), Sense::click());
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let color = if resp.hovered() { ACCENT } else { Color32::from_gray(0xbb) };
+        ui.painter().text(area.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, "+  Click to add a tab", FontId::monospace(18.0), color);
+        ui.painter().text(
+            area.center() + vec2(0.0, 14.0),
+            Align2::CENTER_CENTER,
+            "pick a folder; its four panes run Claude there · Ctrl+T or + also add tabs",
+            FontId::monospace(12.0),
+            DIM,
+        );
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || enter {
+            self.add_tab();
+        }
     }
 
     fn apply(&mut self, i: usize, action: PaneAction, ctx: &egui::Context) {
@@ -1265,7 +1267,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.transcript_rects.clear();
-        if let Some(prompt) = self.autostart.take() {
+        if let Some(prompt) = self.autostart.take_if(|_| !self.tabs.is_empty()) {
             self.apply(0, PaneAction::Start { resume: false }, &ctx);
             let tab = &mut self.tabs[self.active];
             if let Some(s) = tab.panes[0].session.as_mut() {
