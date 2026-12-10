@@ -16,16 +16,363 @@ pub enum ImageRef {
     Bytes(Img),
 }
 
-pub fn transcript(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool) {
+pub struct Jump {
+    pub entry: usize,
+    pub at: std::time::Instant,
+    pub scrolled: bool,
+}
+
+const JUMP_FLASH_SECS: f32 = 1.6;
+
+#[derive(Default)]
+pub struct HeightCache {
+    width: f32,
+    verbose: bool,
+    rows: Vec<Option<(u64, f32)>>,
+    layout: Vec<Row>,
+    layout_len: usize,
+    textured: std::collections::HashSet<usize>,
+}
+
+const OFFSCREEN_MARGIN: f32 = 400.0;
+const TEXTURE_KEEP_MARGIN: f32 = 4000.0;
+
+fn entry_images(entry: &Entry) -> Vec<&Img> {
+    match entry {
+        Entry::User { images, .. } => images.iter().collect(),
+        Entry::Text { files, .. } => files.iter().map(|(_, img)| img).collect(),
+        Entry::Tool { result: Some(r), .. } => r.images.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn entry_signature(entry: &Entry) -> u64 {
+    match entry {
+        Entry::User { text, images } => text.len() as u64 ^ ((images.len() as u64) << 40),
+        Entry::Text { text, files } => text.len() as u64 ^ ((files.len() as u64) << 40),
+        Entry::Thinking(t) => t.len() as u64,
+        Entry::Tool { result, children, .. } => {
+            1 + result.as_ref().map_or(0, |r| 2 + r.text.len() as u64 + ((r.images.len() as u64) << 40)) + ((children.len() as u64) << 48)
+        }
+        Entry::Bash { output, .. } => output.len() as u64,
+        Entry::Info(t) | Entry::Error(t) => t.len() as u64,
+        Entry::Done { .. } => 0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Read,
+    Search,
+    List,
+    Other,
+    Edit,
+    Web,
+    Misc,
+}
+
+const STANDALONE_TOOLS: [&str; 8] = ["Agent", "Task", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "TodoWrite", "SendUserFile", "PushNotification"];
+
+const READ_CMDS: [&str; 9] = ["cat", "head", "tail", "type", "get-content", "gc", "less", "more", "bat"];
+const SEARCH_CMDS: [&str; 8] = ["grep", "rg", "egrep", "find", "fd", "select-string", "sls", "findstr"];
+const LIST_CMDS: [&str; 6] = ["ls", "dir", "tree", "get-childitem", "gci", "ll"];
+const QUIET_CMDS: [&str; 22] = [
+    "wc", "pwd", "which", "where", "file", "stat", "du", "sort", "uniq", "cut", "tr", "echo", "test-path", "get-item", "resolve-path",
+    "split-path", "get-location", "measure-object", "select-object", "format-table", "where-object", "out-string",
+];
+const GIT_READ: [&str; 8] = ["status", "log", "diff", "show", "branch", "blame", "rev-parse", "ls-files"];
+
+fn shell_lookup(command: &str) -> Option<Lookup> {
+    let mut kind: Option<Lookup> = None;
+    if command.contains('`') || command.contains("$(") {
+        return None;
+    }
+    let mut rest = command.replace("2>/dev/null", "").replace("2>$null", "").replace("2>&1", "");
+    if rest.contains('>') {
+        return None;
+    }
+    for sep in ["&&", "||", ";", "\n"] {
+        rest = rest.replace(sep, "|");
+    }
+    for segment in rest.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut words = segment.split_whitespace();
+        let first = words.next().unwrap_or_default().to_ascii_lowercase();
+        let first = first.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe").to_string();
+        let this = match first.as_str() {
+            "cd" | "set-location" => continue,
+            "sed" if segment.contains(" -n") && !segment.contains(" -i") => Lookup::Read,
+            "git" => match words.find(|w| !w.starts_with('-')) {
+                Some(sub) if GIT_READ.contains(&sub) => Lookup::Other,
+                _ => return None,
+            },
+            c if READ_CMDS.contains(&c) => Lookup::Read,
+            c if SEARCH_CMDS.contains(&c) => Lookup::Search,
+            c if LIST_CMDS.contains(&c) => Lookup::List,
+            c if QUIET_CMDS.contains(&c) => Lookup::Other,
+            _ => return None,
+        };
+        if kind.is_none_or(|k| k == Lookup::Other) {
+            kind = Some(this);
+        }
+    }
+    kind
+}
+
+fn lookup_kind(entry: &Entry) -> Option<Lookup> {
+    let Entry::Tool { name, input, .. } = entry else { return None };
+    match name.as_str() {
+        "Read" | "NotebookRead" => Some(Lookup::Read),
+        "Grep" | "Glob" => Some(Lookup::Search),
+        "LS" => Some(Lookup::List),
+        "Bash" | "PowerShell" if input.get("run_in_background").and_then(Value::as_bool) != Some(true) => {
+            Some(shell_lookup(input.get("command").and_then(Value::as_str).unwrap_or_default()).unwrap_or(Lookup::Other))
+        }
+        "Bash" | "PowerShell" => None,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Some(Lookup::Edit),
+        "WebSearch" | "WebFetch" => Some(Lookup::Web),
+        n if STANDALONE_TOOLS.contains(&n) || n.to_lowercase().contains("artifact") => None,
+        _ => Some(Lookup::Misc),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    start: usize,
+    end: usize,
+    group: bool,
+}
+
+fn transcript_rows(entries: &[Entry], verbose: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let mut end = i;
+        let mut lookups = 0;
+        while !verbose && end < entries.len() {
+            match &entries[end] {
+                e if lookup_kind(e).is_some() => lookups += 1,
+                Entry::Thinking(_) if lookups > 0 => {}
+                _ => break,
+            }
+            end += 1;
+        }
+        while end > i && matches!(entries[end - 1], Entry::Thinking(_)) {
+            end -= 1;
+        }
+        if lookups >= 2 {
+            rows.push(Row { start: i, end, group: true });
+            i = end;
+        } else {
+            rows.push(Row { start: i, end: i + 1, group: false });
+            i += 1;
+        }
+    }
+    rows
+}
+
+fn group_summary(entries: &[Entry], running: bool) -> String {
+    let mut counts = [0usize; 7];
+    for e in entries {
+        if let Some(k) = lookup_kind(e) {
+            counts[k as usize] += 1;
+        }
+    }
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let verbs: [(&str, &str, &str, &str); 7] = [
+        ("Read", "Reading", "file", "files"),
+        ("Searched for", "Searching for", "pattern", "patterns"),
+        ("Listed", "Listing", "directory", "directories"),
+        ("Ran", "Running", "command", "commands"),
+        ("Made", "Making", "edit", "edits"),
+        ("Made", "Making", "web request", "web requests"),
+        ("Used", "Using", "other tool", "other tools"),
+    ];
+    let parts: Vec<String> = verbs
+        .iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .enumerate()
+        .map(|(k, ((past, now, one, many), n))| {
+            let verb = if running { now } else { past };
+            let verb = if k == 0 { verb.to_string() } else { verb.to_lowercase() };
+            format!("{verb} {}", plural(n, one, many))
+        })
+        .collect();
+    let mut text = parts.join(", ");
+    if running {
+        text.push('…');
+    }
+    text
+}
+
+fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, session: &Session) {
+    let open_id = ui.make_persistent_id(("lookup_group", start));
+    let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let running = session.status == Status::Busy && members.iter().any(|e| matches!(e, Entry::Tool { result: None, .. }));
+    let failed = members.iter().any(|e| matches!(e, Entry::Tool { result: Some(r), .. } if r.is_error));
+    let color = if running {
+        ACCENT
+    } else if failed {
+        RED
+    } else {
+        GREEN
+    };
+    let arrow = if open { "▾" } else { "▸" };
+    let cli_summary = members.iter().rev().find_map(|e| match e {
+        Entry::Tool { id, .. } => session.tool_summaries.get(id),
+        _ => None,
+    });
+    let mut label = match cli_summary.filter(|_| !running) {
+        Some(s) => format!("{s}  ({}) {arrow}", group_summary(members, false)),
+        None => format!("{} {arrow}", group_summary(members, running)),
+    };
+    if running {
+        let current = members.iter().rev().find_map(|e| match e {
+            Entry::Tool { name, input, result: None, .. } => Some(tool_summary(name, input)),
+            _ => None,
+        });
+        if let Some(c) = current {
+            label.push_str(&format!("  {c}"));
+        }
+    }
+    bullet_row(ui, color, |ui| {
+        let r = ui.add(egui::Label::new(RichText::new(label).monospace().color(Color32::from_gray(0xcc))).truncate().sense(Sense::click()));
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show each call (ctrl+o shows everything)").clicked() {
+            ui.data_mut(|d| d.insert_temp(open_id, !open));
+        }
+    });
+    if !open {
+        let images: Vec<Img> = members
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool { result: Some(r), .. } => Some(r.images.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !images.is_empty() {
+            thumbs(ui, &images, lightbox);
+        }
+        return;
+    }
+    for (k, entry) in members.iter().enumerate() {
+        ui.push_id(start + k, |ui| entry_ui(ui, entry, md, lightbox, false, session));
+    }
+}
+
+pub fn transcript(
+    ui: &mut Ui,
+    session: &Session,
+    md: &mut CommonMarkCache,
+    lightbox: &mut Option<ImageRef>,
+    verbose: bool,
+    jump: &mut Option<Jump>,
+    heights: &mut HeightCache,
+) -> Option<usize> {
     ui.spacing_mut().item_spacing.y = 8.0;
-    for (i, entry) in session.entries.iter().enumerate() {
-        ui.push_id(i, |ui| entry_ui(ui, entry, md, lightbox, verbose, session));
+    let viewport_top = ui.clip_rect().top();
+    let mut prompt_above: Option<(usize, f32)> = None;
+    let width = ui.available_width();
+    if heights.width != width || heights.verbose != verbose {
+        let textured = std::mem::take(&mut heights.textured);
+        *heights = HeightCache { width, verbose, textured, ..Default::default() };
+    }
+    if heights.layout_len != session.entries.len() || heights.layout.is_empty() {
+        heights.layout = transcript_rows(&session.entries, verbose);
+        heights.layout_len = session.entries.len();
+    }
+    heights.rows.resize(session.entries.len(), None);
+    let visible = ui.clip_rect().expand2(egui::vec2(0.0, OFFSCREEN_MARGIN));
+    for k in 0..heights.layout.len() {
+        let row = heights.layout[k];
+        let members = &session.entries[row.start..row.end];
+        let mut sig = members.iter().fold(row.end as u64, |acc, e| acc.rotate_left(7) ^ entry_signature(e));
+        if row.group {
+            let open = ui.data(|d| d.get_temp::<bool>(ui.make_persistent_id(("lookup_group", row.start))).unwrap_or(false));
+            sig ^= 0x9e37_79b9 * (1 + open as u64);
+        }
+        let cached = heights.rows[row.start].filter(|(s, _)| *s == sig).map(|(_, h)| h);
+        let jumping = jump.as_ref().is_some_and(|j| (row.start..row.end).contains(&j.entry));
+        let top = ui.cursor().top();
+        let rect = match cached {
+            Some(h) if !jumping && (top > visible.bottom() || top + h < visible.top()) => {
+                let far = top > visible.bottom() + TEXTURE_KEEP_MARGIN || top + h < visible.top() - TEXTURE_KEEP_MARGIN;
+                if far && heights.textured.remove(&row.start) {
+                    for img in members.iter().flat_map(entry_images) {
+                        ui.ctx().forget_image(&img.uri);
+                    }
+                }
+                ui.allocate_space(egui::vec2(width, h)).1
+            }
+            _ => {
+                if members.iter().any(|e| !entry_images(e).is_empty()) {
+                    heights.textured.insert(row.start);
+                }
+                let rect = if row.group {
+                    ui.scope(|ui| group_ui(ui, row.start, members, md, lightbox, session)).response.rect
+                } else {
+                    ui.push_id(row.start, |ui| entry_ui(ui, &members[0], md, lightbox, verbose, session)).response.rect
+                };
+                heights.rows[row.start] = Some((sig, rect.height()));
+                rect
+            }
+        };
+        if matches!(members[0], Entry::User { .. }) && session.is_queued_entry(row.start) {
+            ui.painter().text(
+                rect.right_top() + egui::vec2(-8.0, 6.0),
+                egui::Align2::RIGHT_TOP,
+                "queued · esc sends it now",
+                egui::FontId::monospace(11.0),
+                ACCENT,
+            );
+        }
+        if matches!(members[0], Entry::User { .. }) && rect.top() < viewport_top {
+            prompt_above = Some((row.start, rect.bottom()));
+        }
+        let Some(j) = jump.as_mut().filter(|j| (row.start..row.end).contains(&j.entry)) else {
+            continue;
+        };
+        if !j.scrolled {
+            ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            j.scrolled = true;
+        }
+        let fade = 1.0 - j.at.elapsed().as_secs_f32() / JUMP_FLASH_SECS;
+        if fade > 0.0 {
+            ui.painter().rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.0, ACCENT.gamma_multiply(fade)), egui::StrokeKind::Outside);
+            ui.ctx().request_repaint();
+        }
+    }
+    if ui.cursor().top() < visible.top() {
+        ui.ctx().request_repaint();
+    }
+    if jump.as_ref().is_some_and(|j| j.entry >= session.entries.len() || j.at.elapsed().as_secs_f32() > JUMP_FLASH_SECS) {
+        *jump = None;
     }
     if !session.live_text.is_empty() {
         bullet_row(ui, Color32::WHITE, |ui| {
             CommonMarkViewer::new().show(ui, md, &session.live_text);
         });
     }
+    prompt_above.filter(|&(_, bottom)| bottom < viewport_top).map(|(i, _)| i)
+}
+
+pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: usize) -> bool {
+    let Some(Entry::User { text, images }) = session.entries.get(entry) else { return false };
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let label = match (first.is_empty(), images.len()) {
+        (true, 0) => return false,
+        (true, n) => format!("❯ [{n} image{}]", if n == 1 { "" } else { "s" }),
+        _ => format!("❯ {first}"),
+    };
+    let rect = egui::Rect::from_min_size(area.min, egui::vec2(area.width() - 10.0, 24.0));
+    let resp = ui.interact(rect, ui.scope_id().with("sticky_prompt"), Sense::click());
+    let fill = if resp.hovered() { Color32::from_gray(0x33) } else { USER_BG };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, fill);
+    let galley = painter.layout_no_wrap(label, egui::FontId::monospace(13.0), Color32::from_gray(0xe8));
+    let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
+    painter.with_clip_rect(text_rect).galley(egui::pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, Color32::from_gray(0xe8));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to this prompt").clicked()
 }
 
 fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool, session: &Session) {
@@ -83,8 +430,15 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
             gutter_row(
                 ui,
                 |ui| {
-                    ui.label(RichText::new(format!("! {command}")).monospace().color(BASH));
-                    if !output.is_empty() {
+                    let open_id = ui.make_persistent_id("bang");
+                    let open = verbose || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+                    let arrow = if output.is_empty() { "" } else if open { " ▾" } else { " ▸" };
+                    let first = command.lines().next().unwrap_or_default();
+                    let r = ui.add(egui::Label::new(RichText::new(format!("! {first}{arrow}")).monospace().color(BASH)).truncate().sense(Sense::click()));
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ui.data_mut(|d| d.insert_temp(open_id, !open));
+                    }
+                    if open && !output.is_empty() {
                         ui.add(egui::Label::new(RichText::new(clip(output, 20_000)).monospace().small().color(DIM)).wrap());
                     }
                 },
@@ -186,6 +540,7 @@ fn tool_ui(
     if name == "TodoWrite" {
         return todo_ui(ui, input, color);
     }
+    let shell = matches!(name, "Bash" | "PowerShell");
     let arrow = if open { "▾" } else { "▸" };
     let mut header = egui::text::LayoutJob::default();
     let size = ui.style().text_styles[&egui::TextStyle::Monospace].size;
@@ -211,8 +566,11 @@ fn tool_ui(
         if !children.is_empty() {
             line.push_str(&format!(" · {} tool uses", children.len()));
         }
+        if let Some((tool, secs)) = session.subagent_progress.get(id) {
+            line.push_str(&format!(" · now {tool} {}", fmt_secs(*secs)));
+        }
         header.append(&line, 0.0, egui::TextFormat::simple(small, ACCENT));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     } else if let Some(d) = session.tool_took.get(id).filter(|d| d.as_secs_f32() >= 1.0) {
         let mut line = format!("  {}", fmt_secs(d.as_secs()));
         if !children.is_empty() {
@@ -221,25 +579,25 @@ fn tool_ui(
         header.append(&line, 0.0, egui::TextFormat::simple(small, DIM));
     }
     bullet_row(ui, color, |ui| {
-        let r = ui.add(egui::Label::new(header).truncate().sense(Sense::click()));
-        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            ui.data_mut(|d| d.insert_temp(open_id, !open));
+        let file = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str);
+        let r = ui.add(egui::Label::new(header).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let r = match file {
+            Some(_) => r.on_hover_text("Click to expand · ctrl+click to view the file"),
+            None => r,
+        };
+        if r.clicked() {
+            match file.filter(|_| ui.input(|i| i.modifiers.ctrl)) {
+                Some(path) => {
+                    let line = input.get("offset").and_then(Value::as_u64).unwrap_or(1);
+                    request_open_file(ui.ctx(), &format!("file:///{}#L{line}", path.replace('\\', "/")));
+                }
+                None => {
+                    ui.data_mut(|d| d.insert_temp(open_id, !open));
+                }
+            }
         }
         if open {
             tool_input_ui(ui, name, input, md);
-        } else if matches!(name, "Bash" | "PowerShell") {
-            let cmd = input.get("command").and_then(Value::as_str).unwrap_or_default().trim();
-            let fits = (ui.available_width() / 8.6) as usize;
-            if cmd.lines().count() > 1 || cmd.chars().count() + name.len() + 4 > fits {
-                let lines: Vec<&str> = cmd.lines().collect();
-                let mut shown = lines.iter().take(8).copied().collect::<Vec<_>>().join("\n");
-                if lines.len() > 8 {
-                    shown.push_str(&format!("\n… +{} lines", lines.len() - 8));
-                }
-                glyph_row(ui, "⎿", |ui| {
-                    ui.add(egui::Label::new(RichText::new(format!("$ {shown}")).monospace().color(Color32::from_gray(0xb0))).wrap());
-                });
-            }
         }
         if !children.is_empty() {
             glyph_row(ui, "⎿", |ui| {
@@ -260,19 +618,20 @@ fn tool_ui(
         if !r.images.is_empty() {
             thumbs(ui, &r.images, lightbox);
         }
-        if r.text.trim().is_empty() {
+        if r.text.trim().is_empty() || (shell && !open) {
             return;
         }
+        let full = verbose || shell;
         let lines: Vec<&str> = r.text.lines().collect();
         let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
         let color = if r.is_error { RED } else { DIM };
         glyph_row(ui, "⎿", |ui| {
-            let body = if verbose { clip(&r.text, 60_000) } else { clip(&preview, 600) };
+            let body = if full { clip(&r.text, 60_000) } else { clip(&preview, 600) };
             ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
             for url in find_urls(&r.text).into_iter().take(4) {
                 ctrl_link(ui, &url, &url);
             }
-            if !verbose && (lines.len() > 4 || r.text.len() > 600) {
+            if !full && (lines.len() > 4 || r.text.len() > 600) {
                 egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(DIM))
                     .id_salt((id, "full"))
                     .show(ui, |ui| {
@@ -341,10 +700,12 @@ fn resolve_target(s: &str, cwd: &std::path::Path) -> Option<String> {
         return None;
     }
     let mut p = s;
+    let mut line: Option<String> = None;
     for _ in 0..2 {
         if let Some((head, tail)) = p.rsplit_once(':') {
             if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-') {
                 p = head;
+                line = tail.split('-').next().filter(|n| !n.is_empty()).map(str::to_string);
             }
         }
     }
@@ -362,7 +723,10 @@ fn resolve_target(s: &str, cwd: &std::path::Path) -> Option<String> {
     if full.contains(['<', '>']) {
         return None;
     }
-    Some(format!("file:///{full}"))
+    Some(match line {
+        Some(n) if path.is_file() => format!("file:///{full}#L{n}"),
+        _ => format!("file:///{full}"),
+    })
 }
 
 fn linkify(text: &str, cwd: &std::path::Path) -> String {
@@ -530,10 +894,98 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
 
 pub fn open_target(ctx: &egui::Context, target: &str) {
     match target.strip_prefix("file:///") {
-        Some(path) => {
-            let _ = std::process::Command::new("explorer.exe").arg(path.replace('/', "\\")).spawn();
-        }
+        Some(_) => request_open_file(ctx, target),
         None => ctx.open_url(egui::OpenUrl::new_tab(target)),
+    }
+}
+
+const OPEN_FILE_KEY: &str = "claude-grid-open-file";
+const VIEWER_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn request_open_file(ctx: &egui::Context, target: &str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with(OPEN_FILE_KEY), target.to_string()));
+}
+
+pub struct FileView {
+    path: std::path::PathBuf,
+    line: Option<usize>,
+    lines: Vec<String>,
+    scrolled: bool,
+}
+
+pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
+    let target: String = ctx.data_mut(|d| d.remove_temp(egui::Id::NULL.with(OPEN_FILE_KEY)))?;
+    let rest = target.strip_prefix("file:///")?;
+    let (path, line) = match rest.rsplit_once("#L") {
+        Some((p, n)) => (p, n.parse::<usize>().ok()),
+        None => (rest, None),
+    };
+    let path = std::path::PathBuf::from(path.replace('/', "\\"));
+    let open_outside = |p: &std::path::Path| {
+        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.is_dir() || meta.len() > VIEWER_MAX_BYTES {
+        open_outside(&path);
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        open_outside(&path);
+        return None;
+    }
+    let lines = String::from_utf8_lossy(&bytes).lines().map(|l| l.replace('\t', "    ")).collect();
+    Some(FileView { path, line, lines, scrolled: false })
+}
+
+pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
+    let Some(v) = view.as_mut() else { return };
+    let mut open = true;
+    let title = v.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    egui::Window::new(title)
+        .id(egui::Id::NULL.with("file_viewer"))
+        .open(&mut open)
+        .default_size([960.0, 680.0])
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("Open").on_hover_text("Open with the default app").clicked() {
+                    let _ = std::process::Command::new("explorer.exe").arg(&v.path).spawn();
+                }
+                if ui.small_button("Show in folder").clicked() {
+                    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", v.path.display())).spawn();
+                }
+                ui.add(egui::Label::new(RichText::new(v.path.display().to_string()).small().color(DIM)).truncate());
+            });
+            let font = egui::FontId::monospace(13.0);
+            let row_h = ui.fonts_mut(|f| f.row_height(&font));
+            let gutter = format!("{}", v.lines.len()).len();
+            let mut area = egui::ScrollArea::both().auto_shrink([false, false]);
+            if !v.scrolled {
+                v.scrolled = true;
+                if let Some(n) = v.line {
+                    area = area.vertical_scroll_offset((n.saturating_sub(6)) as f32 * row_h);
+                }
+            }
+            area.show_rows(ui, row_h, v.lines.len(), |ui, rows| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for k in rows {
+                    let target = v.line == Some(k + 1);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&format!("{:>gutter$}  ", k + 1), 0.0, egui::TextFormat::simple(font.clone(), Color32::from_gray(0x5a)));
+                    let color = if target { Color32::WHITE } else { Color32::from_gray(0xd0) };
+                    let mut format = egui::TextFormat::simple(font.clone(), color);
+                    if target {
+                        format.background = Color32::from_rgb(0x26, 0x4f, 0x78);
+                    }
+                    job.append(&v.lines[k], 0.0, format);
+                    job.wrap.max_width = f32::INFINITY;
+                    ui.add(egui::Label::new(job).extend());
+                }
+            });
+        });
+    if !open {
+        *view = None;
     }
 }
 

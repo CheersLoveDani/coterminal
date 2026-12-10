@@ -2,6 +2,7 @@
 
 mod app;
 mod dwrite;
+mod feed;
 mod footer;
 mod session;
 mod view;
@@ -111,6 +112,7 @@ fn setup_style(ctx: &egui::Context) {
         style.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));
         style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
         style.spacing.scroll.floating = true;
+        style.scroll_animation = egui::style::ScrollAnimation::none();
     });
 }
 

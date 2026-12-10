@@ -1,3 +1,4 @@
+use crate::feed;
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
 use crate::session::{Entry, Img, Session, Status, media_for_path, transcript_exists};
 use crate::view::{self, ACCENT, DIM, ImageRef};
@@ -95,6 +96,17 @@ struct Pane {
     attachments: Vec<(Img, &'static str)>,
     md: CommonMarkCache,
     saved_id: Option<String>,
+    jump: Option<view::Jump>,
+    heights: view::HeightCache,
+    derived: Option<Derived>,
+    seen_sends: u64,
+}
+
+struct Derived {
+    key: (u64, usize, Status),
+    agents: Vec<AgentInfo>,
+    artifacts: Vec<(String, String)>,
+    feed: Vec<feed::FeedItem>,
 }
 
 struct Tab {
@@ -148,6 +160,7 @@ impl Tab {
 enum Badge {
     Agents,
     Artifacts,
+    Feed,
 }
 
 enum PaneAction {
@@ -156,6 +169,7 @@ enum PaneAction {
     Start { resume: bool },
     ToggleZoom,
     Stop,
+    Jump(usize),
 }
 
 pub struct App {
@@ -163,12 +177,14 @@ pub struct App {
     active: usize,
     claude_args: Vec<String>,
     lightbox: Option<ImageRef>,
+    file_view: Option<view::FileView>,
     focus_input: bool,
     renaming: Option<(usize, String)>,
     settings: Option<(usize, TabConfig)>,
     dirty: bool,
     click_refocus: bool,
     autostart: Option<String>,
+    transcript_rects: Vec<Rect>,
 }
 
 impl App {
@@ -187,16 +203,22 @@ impl App {
             active,
             claude_args: cfg.claude_args,
             lightbox: None,
+            file_view: None,
             focus_input: true,
             renaming: None,
             settings: None,
             dirty: false,
             click_refocus: false,
             autostart: std::env::args().skip_while(|a| a != "--prompt").nth(1),
+            transcript_rects: Vec::new(),
         }
     }
 
     fn save(&mut self) {
+        self.save_state(false);
+    }
+
+    fn save_state(&mut self, wait: bool) {
         let tabs = self
             .tabs
             .iter()
@@ -216,23 +238,21 @@ impl App {
             })
             .collect();
         let cfg = Config { tabs, active: self.active, claude_args: self.claude_args.clone() };
-        let path = config_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = std::fs::write(path, json);
-        }
         self.dirty = false;
+        let Ok(json) = serde_json::to_string_pretty(&cfg) else { return };
+        write_state(json, wait);
     }
 
-    fn poll_sessions(&mut self, ctx: &egui::Context) {
-        let mut any_busy = false;
+    fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool, window_focused: bool) {
+        let mut needs_attention = false;
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(s) = pane.session.as_mut() else { continue };
+                s.set_visible(!minimized && ti == self.active && tab.zoomed.is_none_or(|z| z == pi));
                 let before = s.session_id.clone();
+                let was_unseen = s.unseen;
                 s.poll();
+                needs_attention |= s.unseen && !was_unseen;
                 if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
                     pane.saved_id = s.session_id.clone();
                     self.dirty = true;
@@ -240,11 +260,10 @@ impl App {
                 if ti == self.active && pi == tab.focused {
                     s.unseen = false;
                 }
-                any_busy |= s.status == Status::Busy;
             }
         }
-        if any_busy {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if needs_attention && (minimized || !window_focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
     }
 
@@ -701,9 +720,17 @@ impl App {
                 }
                 pane.session = Some(session);
                 pane.md = CommonMarkCache::default();
+                pane.heights = view::HeightCache::default();
+                pane.derived = None;
+                pane.seen_sends = 0;
                 tab.focused = i;
                 self.focus_input = true;
                 self.dirty = true;
+            }
+            PaneAction::Jump(entry) => {
+                let pane = &mut tab.panes[i];
+                pane.jump = Some(view::Jump { entry, at: std::time::Instant::now(), scrolled: false });
+                pane.popup = None;
             }
             PaneAction::ToggleZoom => {
                 tab.focused = i;
@@ -749,6 +776,20 @@ impl App {
         };
         ui.painter().rect_filled(rect, 4, PANE_BG);
         ui.painter().rect_stroke(rect, 4, stroke, egui::StrokeKind::Inside);
+        let badge = pane.session.as_ref().and_then(|s| {
+            if !s.pending.is_empty() && !focused {
+                Some(ACCENT)
+            } else if s.unseen {
+                Some(Color32::WHITE)
+            } else {
+                None
+            }
+        });
+        if let Some(color) = badge {
+            let at = pos2(rect.left() + 16.0, rect.top() + 1.0);
+            ui.painter().circle_filled(at, 6.0, PANE_BG);
+            ui.painter().circle_filled(at, 4.0, color);
+        }
 
         let inner = rect.shrink(6.0);
         let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -869,7 +910,7 @@ impl App {
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }
-            return overlay_controls(&mut ui, inner, zoomed, false, None, None, None, &mut pane.popup);
+            return overlay_controls(&mut ui, inner, zoomed, false, None, None, None, None, &mut pane.popup);
         };
 
         let input_id = ui.scope_id().with(("input", tab_id, i));
@@ -877,16 +918,30 @@ impl App {
         let footer_h: f32 = ui.data(|d| d.get_temp(fh_id).unwrap_or(48.0));
         let scroll_h = (inner.height() - footer_h - 6.0).max(40.0);
         let verbose = pane.inp.verbose;
-        egui::ScrollArea::vertical()
+        let scroll_down = pane.seen_sends != session.sends;
+        pane.seen_sends = session.sends;
+        let transcript = egui::ScrollArea::vertical()
             .id_salt(("scroll", tab_id, i))
             .max_height(scroll_h)
             .min_scrolled_height(scroll_h)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(&mut ui, |ui| {
-                view::transcript(ui, session, &mut pane.md, &mut self.lightbox, verbose);
+                let above = view::transcript(ui, session, &mut pane.md, &mut self.lightbox, verbose, &mut pane.jump, &mut pane.heights);
                 ui.add_space(8.0);
+                if scroll_down {
+                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    ui.ctx().request_repaint();
+                }
+                above
             });
+        self.transcript_rects.push(transcript.inner_rect);
+        let at_bottom = transcript.state.clamped_offset().y + transcript.inner_rect.height() >= transcript.content_size.y - 4.0;
+        if let Some(entry) = transcript.inner.filter(|_| !at_bottom) {
+            if view::sticky_prompt(&mut ui, transcript.inner_rect, session, entry) {
+                pane.jump = Some(view::Jump { entry, at: std::time::Instant::now(), scrolled: false });
+            }
+        }
 
         let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.top() + scroll_h + 6.0), inner.max);
         let mut fui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -905,7 +960,7 @@ impl App {
         let used = fui.min_rect().height();
         if (used - footer_h).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(fh_id, used));
-            ui.ctx().request_repaint();
+            ui.ctx().request_discard("footer height changed");
         }
 
         if session.status == Status::Exited && session.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
@@ -913,10 +968,13 @@ impl App {
                 pane.saved_id = Some(id);
             }
         }
-        let agents = agent_list(session);
-        let artifacts = artifact_list(session);
+        let key = (session.rev, session.entries.len(), session.status);
+        if pane.derived.as_ref().is_none_or(|d| d.key != key) {
+            pane.derived = Some(Derived { key, agents: agent_list(session), artifacts: artifact_list(session), feed: feed::collect(session) });
+        }
         let remote = session.remote_url.clone();
-        let overlay = overlay_controls(&mut ui, inner, zoomed, true, Some(&agents), Some(&artifacts), remote.as_deref(), &mut pane.popup);
+        let d = pane.derived.as_ref().expect("derived lists were just built");
+        let overlay = overlay_controls(&mut ui, inner, zoomed, true, Some(&d.agents), Some(&d.artifacts), Some(&d.feed), remote.as_deref(), &mut pane.popup);
         match fa {
             Some(FooterAction::Clear) => Some(PaneAction::Start { resume: false }),
             Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
@@ -983,6 +1041,7 @@ fn overlay_controls(
     has_session: bool,
     agents: Option<&[AgentInfo]>,
     artifacts: Option<&[(String, String)]>,
+    feed: Option<&[feed::FeedItem]>,
     remote: Option<&str>,
     popup: &mut Option<Badge>,
 ) -> Option<PaneAction> {
@@ -1031,6 +1090,14 @@ fn overlay_controls(
         }
         badge_rects.push((Badge::Artifacts, r));
     }
+    if let Some(items) = feed.filter(|f| !f.is_empty()) {
+        let (r, resp) = button(ui, 44.0, "feed");
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("≡ {}", items.len()), FontId::monospace(12.5), Color32::from_gray(0xc8));
+        if resp.on_hover_text("Prompts, images and artifacts — click one to jump to it").clicked() {
+            *popup = if *popup == Some(Badge::Feed) { None } else { Some(Badge::Feed) };
+        }
+        badge_rects.push((Badge::Feed, r));
+    }
     if let Some(ags) = agents.filter(|a| !a.is_empty()) {
         let running = ags.iter().filter(|a| a.running).count();
         let (label, color) = if running > 0 { (format!("⧉ {running}"), ACCENT) } else { (format!("⧉ {}", ags.len()), DIM) };
@@ -1055,6 +1122,12 @@ fn overlay_controls(
         .show(ui.ctx(), |ui| {
             Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(width);
+                if which == Badge::Feed {
+                    if let Some(entry) = feed::list_ui(ui, feed.unwrap_or_default(), inner.height() * 0.7) {
+                        action = Some(PaneAction::Jump(entry));
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical().max_height(inner.height() * 0.7).show(ui, |ui| match which {
                     Badge::Agents => {
                         for a in agents.unwrap_or_default() {
@@ -1070,6 +1143,7 @@ fn overlay_controls(
                             ui.add_space(4.0);
                         }
                     }
+                    Badge::Feed => {}
                     Badge::Artifacts => {
                         for (title, url) in artifacts.unwrap_or_default() {
                             ui.horizontal(|ui| {
@@ -1097,7 +1171,12 @@ fn take_key(ctx: &egui::Context, key: Key, pred: impl Fn(Modifiers) -> bool) -> 
         i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && pred(*modifiers)));
         let hit = i.events.len() != before;
         if hit {
-            i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: false, .. } if *k == key));
+            let name = key.name();
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: k, pressed: false, .. } => *k != key,
+                egui::Event::Text(t) => !t.eq_ignore_ascii_case(name),
+                _ => true,
+            });
         }
         hit
     })
@@ -1185,6 +1264,7 @@ fn encode_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.transcript_rects.clear();
         if let Some(prompt) = self.autostart.take() {
             self.apply(0, PaneAction::Start { resume: false }, &ctx);
             let tab = &mut self.tabs[self.active];
@@ -1192,9 +1272,20 @@ impl eframe::App for App {
                 s.send(prompt, Vec::new());
             }
         }
-        self.poll_sessions(&ctx);
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let window_focused = ctx.input(|i| i.viewport().focused != Some(false));
+        self.poll_sessions(&ctx, minimized, window_focused);
+        if minimized {
+            if self.dirty {
+                self.save();
+            }
+            return;
+        }
         edge_resize(&ctx);
         self.handle_hotkeys(&ctx);
+        if self.file_view.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.file_view = None;
+        }
 
         egui::Panel::top("tabs")
             .frame(Frame::new().fill(Color32::from_gray(0x1c)).inner_margin(Margin { left: 4, right: 0, top: 0, bottom: 0 }))
@@ -1210,6 +1301,10 @@ impl eframe::App for App {
             .inner;
         self.handle_drops(&ctx, &rects);
         view::lightbox_ui(&ctx, &mut self.lightbox);
+        if let Some(v) = view::take_open_file(&ctx) {
+            self.file_view = Some(v);
+        }
+        view::file_viewer_ui(&ctx, &mut self.file_view);
         self.settings_window(&ctx);
         ui.painter().rect_stroke(ctx.content_rect(), 0, Stroke::new(1.0, Color32::from_gray(0x33)), egui::StrokeKind::Inside);
 
@@ -1218,7 +1313,100 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self) {
-        self.save();
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        press_beside_line_selects_from_its_end(ctx, &self.transcript_rects, raw);
+        instant_wheel(raw);
     }
+
+    fn on_exit(&mut self) {
+        self.save_state(true);
+    }
+}
+
+fn write_state(json: String, wait: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let generation = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let write = move || {
+        let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if LATEST.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let path = config_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    };
+    if wait {
+        write();
+    } else {
+        std::thread::spawn(write);
+    }
+}
+
+fn press_beside_line_selects_from_its_end(ctx: &egui::Context, transcripts: &[Rect], raw: &mut egui::RawInput) {
+    use egui::{Event, PointerButton};
+    let Some(press) = raw.events.iter().position(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. })) else {
+        return;
+    };
+    let Event::PointerButton { pos, .. } = raw.events[press] else {
+        return;
+    };
+    let Some(area) = transcripts.iter().find(|r| r.contains(pos)) else {
+        return;
+    };
+    let Some(layer) = ctx.layer_id_at(pos) else {
+        return;
+    };
+    let target = ctx.viewport(|vp| {
+        let widgets: Vec<_> = vp.prev_pass.widgets.get_layer(layer).filter(|w| w.enabled && area.intersects(w.interact_rect)).collect();
+        if widgets.iter().any(|w| w.sense.senses_click() && w.interact_rect.contains(pos)) {
+            return None;
+        }
+        widgets
+            .iter()
+            .filter(|w| w.sense.senses_click() && w.sense.senses_drag())
+            .map(|w| w.interact_rect)
+            .filter(|r| r.right() < pos.x && r.left() >= area.left() && r.y_range().contains(pos.y))
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .map(|r| pos2(r.right() - 1.0, pos.y))
+    });
+    let Some(target) = target else {
+        return;
+    };
+    for e in &mut raw.events[..=press] {
+        match e {
+            Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => *p = target,
+            _ => {}
+        }
+    }
+}
+
+// egui eases any wheel step of 8 points or more over several frames; steps below that apply at once.
+fn instant_wheel(raw: &mut egui::RawInput) {
+    use egui::{Event, MouseWheelUnit, TouchPhase};
+    const STEP: f32 = 7.5;
+    const LINES_PER_NOTCH: f32 = 3.0;
+    const LINE_HEIGHT: f32 = 20.0;
+    let line = LINES_PER_NOTCH * LINE_HEIGHT;
+    let page = raw.screen_rect.map_or(800.0, |r| r.height());
+    let mut out = Vec::with_capacity(raw.events.len());
+    for e in raw.events.drain(..) {
+        let Event::MouseWheel { unit, delta, modifiers, phase: TouchPhase::Move, source } = e else {
+            out.push(e);
+            continue;
+        };
+        let points = match unit {
+            MouseWheelUnit::Point => delta,
+            MouseWheelUnit::Line => delta * line,
+            MouseWheelUnit::Page => delta * page,
+        };
+        let n = (points.length() / STEP).ceil().max(1.0);
+        for _ in 0..n as usize {
+            out.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: points / n, modifiers, phase: TouchPhase::Move, source });
+        }
+    }
+    raw.events = out;
 }

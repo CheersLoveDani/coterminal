@@ -7,7 +7,7 @@ use std::path::Path;
 
 
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
-const LOCAL_COMMANDS: [(&str, &str); 12] = [
+const LOCAL_COMMANDS: [(&str, &str); 15] = [
     ("quit", "End this Claude (click the pane to start again)"),
     ("remote-control", "Toggle Remote Control (claude.ai / mobile)"),
     ("status", "Model, mode, folder, session and MCP servers"),
@@ -20,7 +20,13 @@ const LOCAL_COMMANDS: [(&str, &str); 12] = [
     ("exit", "End this Claude"),
     ("verbose", "Toggle full tool output (Ctrl+O)"),
     ("help", "Show keyboard shortcuts"),
+    ("rewind", "Pick a prompt to rewind to; optionally restore the files too"),
+    ("btw", "Ask a side question without interrupting Claude"),
+    ("tasks", "Background tasks: live output, stop"),
 ];
+
+const COLOR_NAMES: [&str; 9] = ["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default"];
+const MCP_ACTIONS: [(&str, &str); 3] = [("reconnect", "Reconnect a server"), ("enable", "Turn a server on"), ("disable", "Turn a server off")];
 
 #[derive(Default)]
 pub struct InputState {
@@ -31,6 +37,11 @@ pub struct InputState {
     pub popup_dismissed_for: Option<String>,
     pub verbose: bool,
     pub model_picker: bool,
+    pub rewind_picker: bool,
+    pub rewind_sel: usize,
+    pub tasks_panel: bool,
+    pub task_sel: Option<String>,
+    pub task_polled: Option<std::time::Instant>,
     pub picker_sel: Option<usize>,
     pub color: Option<Color32>,
     pub pending_send: Option<String>,
@@ -86,6 +97,7 @@ pub fn cycle_mode(session: &mut Session) {
 enum Suggestion {
     Command { name: String, hint: String, description: String },
     File(String),
+    Arg { value: String, description: String },
 }
 
 impl Suggestion {
@@ -93,6 +105,7 @@ impl Suggestion {
         match self {
             Suggestion::Command { name, .. } => format!("/{name} "),
             Suggestion::File(p) => format!("@{p} "),
+            Suggestion::Arg { value, .. } => format!("{value} "),
         }
     }
 }
@@ -100,8 +113,8 @@ impl Suggestion {
 fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
     let text = inp.text.as_str();
     if let Some(query) = text.strip_prefix('/') {
-        if query.contains(char::is_whitespace) {
-            return Vec::new();
+        if let Some((cmd, rest)) = query.split_once(char::is_whitespace) {
+            return arg_suggestions(cmd, rest.trim_start(), session);
         }
         let q = query.to_lowercase();
         let mut out: Vec<Suggestion> = LOCAL_COMMANDS
@@ -131,6 +144,30 @@ fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
         .collect();
     hits.sort_by_key(|(name_miss, f)| (*name_miss, f.len()));
     hits.into_iter().take(8).map(|(_, f)| Suggestion::File(f.clone())).collect()
+}
+
+fn arg_suggestions(cmd: &str, rest: &str, session: &Session) -> Vec<Suggestion> {
+    let arg = |value: &str, description: &str| Suggestion::Arg { value: value.to_string(), description: description.to_string() };
+    let matches = |value: &str, q: &str| value.to_lowercase().starts_with(&q.to_lowercase());
+    let mut out: Vec<Suggestion> = match cmd {
+        "model" => session.models.iter().filter(|m| matches(&m.value, rest)).map(|m| arg(&m.value, &m.description)).collect(),
+        "color" => COLOR_NAMES.iter().filter(|c| matches(c, rest)).map(|c| arg(c, "")).collect(),
+        "mcp" => match rest.split_once(char::is_whitespace) {
+            None => MCP_ACTIONS.iter().filter(|(a, _)| matches(a, rest)).map(|(a, d)| arg(a, d)).collect(),
+            Some((_, server)) => session
+                .mcp_servers
+                .iter()
+                .filter(|m| matches(&m.name, server.trim_start()))
+                .map(|m| arg(&m.name, &m.status))
+                .collect(),
+        },
+        _ => Vec::new(),
+    };
+    if out.len() == 1 && matches!(&out[0], Suggestion::Arg { value, .. } if value.eq_ignore_ascii_case(rest.rsplit(char::is_whitespace).next().unwrap_or_default())) {
+        out.clear();
+    }
+    out.truncate(8);
+    out
 }
 
 fn list_files(cwd: &Path) -> Vec<String> {
@@ -179,21 +216,211 @@ pub struct FooterCtx<'a> {
     pub input_id: egui::Id,
 }
 
+fn rewind_into_box(ui: &Ui, inp: &mut InputState, session: &mut Session, input_id: egui::Id) {
+    let Some(text) = session.rewind_last() else { return };
+    inp.text = text;
+    inp.hist_pos = None;
+    move_cursor_to_end(ui, input_id, &inp.text);
+}
+
+fn move_cursor_to_end(ui: &Ui, input_id: egui::Id, text: &str) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), input_id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+    state.store(ui.ctx(), input_id);
+}
+
 pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
     let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
     let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         if session.status == Status::Busy {
             session.interrupt();
-        } else if inp.help || inp.model_picker {
+        } else if inp.help || inp.model_picker || inp.tasks_panel {
             inp.help = false;
             inp.model_picker = false;
-        } else {
+            inp.tasks_panel = false;
+        } else if !session.side.is_empty() {
+            session.side.clear();
+        } else if !inp.text.is_empty() {
             inp.text.clear();
+        } else {
+            rewind_into_box(ui, inp, session, input_id);
         }
     }
     status_line(ui, session, inp);
     action
+}
+
+fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input_id: egui::Id) {
+    let prompts: Vec<_> = session.prompts().into_iter().rev().collect();
+    let n = prompts.len();
+    let mut sel = inp.rewind_sel.min(n.saturating_sub(1));
+    let mut chosen: Option<(usize, bool)> = None;
+    let mut close = false;
+    ui.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::ArrowDown) && n > 0 {
+            sel = (sel + 1) % n;
+        }
+        if i.consume_key(Modifiers::NONE, Key::ArrowUp) && n > 0 {
+            sel = (sel + n - 1) % n;
+        }
+        if i.consume_key(Modifiers::CTRL, Key::Enter) && n > 0 {
+            chosen = Some((sel, true));
+        }
+        if i.consume_key(Modifiers::NONE, Key::Enter) && n > 0 {
+            chosen = Some((sel, false));
+        }
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            close = true;
+        }
+    });
+    Frame::new()
+        .fill(Color32::from_gray(0x18))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Rewind to before a prompt").strong());
+            ui.label(RichText::new("↑↓ pick · enter rewinds the conversation · ctrl+enter also restores files · esc closes").small().color(DIM));
+            if n == 0 {
+                ui.label(RichText::new("No prompts to rewind to").small().color(DIM));
+            }
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (k, p) in prompts.iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                    let resp = ui.interact(rect, ui.make_persistent_id(("rewind_row", k)), Sense::click());
+                    if resp.hovered() && mouse_moved(ui) {
+                        sel = k;
+                    }
+                    if k == sel {
+                        ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                    }
+                    if resp.clicked() {
+                        chosen = Some((k, ui.input(|i| i.modifiers.ctrl)));
+                    }
+                    let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xc8) };
+                    let galley = ui.painter().layout_no_wrap(format!("❯ {}", p.text), egui::FontId::monospace(13.0), color);
+                    ui.painter().with_clip_rect(rect).galley(egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                }
+            });
+        });
+    inp.rewind_sel = sel;
+    if close {
+        inp.rewind_picker = false;
+    }
+    let Some((k, files)) = chosen else { return };
+    inp.rewind_picker = false;
+    if let Some(text) = session.rewind_to(prompts[k].pos, files) {
+        inp.text = text;
+        inp.hist_pos = None;
+        move_cursor_to_end(ui, input_id, &inp.text);
+    }
+}
+
+fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
+    const POLL: std::time::Duration = std::time::Duration::from_secs(1);
+    let mut close = false;
+    let mut toggle: Option<String> = None;
+    let mut stop: Option<String> = None;
+    Frame::new()
+        .fill(Color32::from_gray(0x18))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x8f, 0xb8, 0xff)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Background tasks").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("✕").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if session.background.is_empty() {
+                ui.label(RichText::new("Nothing running in the background").small().color(DIM));
+            }
+            for t in &session.background {
+                let secs = t.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                let open = inp.task_sel.as_deref() == Some(t.id.as_str());
+                ui.horizontal(|ui| {
+                    if ui.small_button(if open { "▾ output" } else { "▸ output" }).clicked() {
+                        toggle = Some(t.id.clone());
+                    }
+                    if ui.small_button("stop").clicked() {
+                        stop = Some(t.id.clone());
+                    }
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", t.desc, crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).truncate());
+                });
+            }
+            let Some(id) = inp.task_sel.clone() else { return };
+            if inp.task_polled.is_none_or(|t| t.elapsed() >= POLL) {
+                session.request_task_output(&id);
+                inp.task_polled = Some(std::time::Instant::now());
+            }
+            ui.ctx().request_repaint_after(POLL);
+            let output = session.task_output.get(&id).map(String::as_str).unwrap_or("…");
+            let mut start = output.len().saturating_sub(20_000);
+            while !output.is_char_boundary(start) {
+                start += 1;
+            }
+            egui::ScrollArea::vertical().id_salt(("task_out", &id)).max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(&output[start..]).monospace().small().color(Color32::from_gray(0xc8))).wrap());
+            });
+        });
+    if close {
+        inp.tasks_panel = false;
+    }
+    if let Some(id) = toggle {
+        inp.task_sel = if inp.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+        inp.task_polled = None;
+    }
+    if let Some(id) = stop {
+        session.stop_task(&id);
+    }
+}
+
+fn side_cards(ui: &mut Ui, session: &mut Session, md: &mut CommonMarkCache) {
+    let mut remove = None;
+    for (k, q) in session.side.iter().enumerate() {
+        Frame::new()
+            .fill(Color32::from_gray(0x16))
+            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xaf, 0x87, 0xff)))
+            .inner_margin(Margin::same(8))
+            .corner_radius(4)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("btw · {}", q.question)).small().color(Color32::from_rgb(0xaf, 0x87, 0xff))).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕").on_hover_text("Dismiss (esc)").clicked() {
+                            remove = Some(k);
+                        }
+                    });
+                });
+                match &q.answer {
+                    None => {
+                        ui.label(RichText::new("thinking…").small().color(DIM));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                    Some(a) if q.failed => {
+                        ui.label(RichText::new(a).small().color(crate::view::RED));
+                    }
+                    Some(a) => {
+                        ui.push_id(("side", k), |ui| {
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                CommonMarkViewer::new().show(ui, md, a);
+                            });
+                        });
+                    }
+                }
+            });
+    }
+    if let Some(k) = remove {
+        session.side.remove(k);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +448,16 @@ fn body(
     if inp.resume_list.is_some() {
         return resume_picker(ui, inp, session.session_id.as_deref());
     }
+    if inp.rewind_picker {
+        rewind_picker(ui, inp, session, input_id);
+        return None;
+    }
+    if inp.tasks_panel {
+        tasks_panel(ui, inp, session);
+    }
+    if !session.side.is_empty() {
+        side_cards(ui, session, md);
+    }
     if inp.help {
         help_panel(ui);
     }
@@ -236,6 +473,8 @@ fn body(
     }
 
     let mut submit = false;
+    let mut cursor_to_end = false;
+    let offer = session.suggestion.as_deref().filter(|_| inp.text.is_empty() && attachments.is_empty() && session.status == Status::Idle);
     if has_focus {
         ui.input_mut(|i| {
             if !sugg.is_empty() {
@@ -258,6 +497,9 @@ fn body(
                         replace_last_token(&mut inp.text, &completion);
                     }
                 }
+            } else if let Some(text) = offer.filter(|_| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                inp.text = text.to_string();
+                cursor_to_end = true;
             } else if !inp.text.contains('\n') {
                 let up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
                 let down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
@@ -318,11 +560,15 @@ fn body(
 
     let bash_mode = inp.text.starts_with('!');
     let border = if bash_mode { BASH } else if focused { Color32::from_gray(0x55) } else { Color32::from_gray(0x2a) };
-    let hint = match session.status {
-        Status::Exited => "❯ Claude stopped: type a message or press Enter to start it again",
-        Status::Busy => "❯ queue a message…",
-        _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)",
+    let hint = match (session.status, offer) {
+        (Status::Exited, _) => "❯ Claude stopped: type a message or press Enter to start it again".to_string(),
+        (Status::Busy, _) => "❯ queue a message…".to_string(),
+        (_, Some(text)) => format!("❯ {text}  (tab to use)"),
+        _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)".to_string(),
     };
+    if cursor_to_end {
+        move_cursor_to_end(ui, input_id, &inp.text);
+    }
     let edit = egui::TextEdit::multiline(&mut inp.text)
         .id(input_id)
         .hint_text(hint)
@@ -350,7 +596,7 @@ fn body(
         inp.text.clear();
     }
 
-    if !submit {
+    if !submit || session.rewinding() {
         return action;
     }
     if session.status == Status::Exited && !inp.text.trim_start().starts_with('/') {
@@ -385,6 +631,22 @@ fn body(
             "resume" | "continue" if !arg.is_empty() => action = Some(FooterAction::ResumeId(arg.to_string())),
             "resume" | "continue" => open_resume_picker(inp, &session.cwd, ui.ctx()),
             "exit" | "quit" => action = Some(FooterAction::Stop),
+            "rewind" => {
+                inp.rewind_picker = true;
+                inp.rewind_sel = 0;
+            }
+            "btw" if !arg.is_empty() => session.ask_side(arg.to_string()),
+            "btw" => {}
+            "tasks" | "bashes" => inp.tasks_panel = true,
+            "mcp" if !arg.is_empty() => {
+                let (op, server) = arg.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+                match (op, server.is_empty()) {
+                    ("reconnect", false) => session.mcp_reconnect(server),
+                    ("enable", false) => session.mcp_toggle(server, true),
+                    ("disable", false) => session.mcp_toggle(server, false),
+                    _ => session.info("Usage: /mcp reconnect|enable|disable <server>".into()),
+                }
+            }
             "verbose" => inp.verbose = !inp.verbose,
             "help" => inp.help = !inp.help,
             "model" if arg.is_empty() => {
@@ -461,6 +723,7 @@ fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) -> Option<(usi
                     format!("/{name}{hint}   {desc}")
                 }
                 Suggestion::File(p) => format!("+ {p}"),
+                Suggestion::Arg { value, description } => format!("{value}   {description}"),
             };
             let r = ui.add(egui::Label::new(RichText::new(line).monospace().small().color(color)).truncate().sense(Sense::click()));
             if r.clicked() {
@@ -477,23 +740,23 @@ pub fn mouse_moved(ui: &Ui) -> bool {
     ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
 }
 
-fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
+fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
     let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
     ui.horizontal(|ui| {
-        let path = session.cwd.display().to_string();
         let right = ui.max_rect().right();
-        let galley = ui.painter().layout_no_wrap(path.clone(), egui::FontId::monospace(11.0), DIM);
-        let w = galley.size().x.min(ui.available_width() * 0.45);
-        let path_rect = egui::Rect::from_min_size(egui::pos2(right - w, ui.cursor().top() + 2.0), vec2(w, 14.0));
-        ui.painter().with_clip_rect(path_rect).galley(egui::pos2(right - galley.size().x.max(w), path_rect.top()), galley, DIM);
-        ui.interact(path_rect, ui.scope_id().with("cwd"), Sense::hover()).on_hover_text(&path);
-        ui.set_max_width(ui.available_width() - w - 12.0);
+        let top = ui.cursor().top();
+        let left = ui.cursor().left();
+        if session.loading_history {
+            ui.label(RichText::new("loading conversation…").small().color(DIM));
+        }
         match session.status {
             Status::Busy => {
                 let t = ui.input(|i| i.time);
                 let glyphs = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
-                let glyph = glyphs[((t * 8.0) as usize) % glyphs.len()];
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+                let window_focused = ui.input(|i| i.viewport().focused != Some(false));
+                let fps = if window_focused { 4.0 } else { 1.0 };
+                let glyph = glyphs[((t * fps) as usize) % glyphs.len()];
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(1.0 / fps));
                 let secs = session.busy_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 let tokens = if session.out_tokens >= 1000 {
                     format!("{:.1}k", session.out_tokens as f64 / 1000.0)
@@ -531,9 +794,15 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
                     let k = h.finish() as usize % VERBS.len();
                     format!("{}…", VERBS[k])
                 };
-                let queued = if session.queued > 0 { format!(" · {} queued", session.queued) } else { String::new() };
                 ui.label(RichText::new(format!("{glyph} {verb}")).color(ACCENT));
-                ui.label(RichText::new(format!("({} · ↓ {tokens} tokens{queued} · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
+                let queued = session.queued_count();
+                if queued > 0 {
+                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(DIM));
+                    let s = if queued == 1 { "" } else { "s" };
+                    ui.label(RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(ACCENT));
+                } else {
+                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
+                }
             }
             Status::Starting => {
                 ui.label(RichText::new("starting…").small().color(DIM));
@@ -549,12 +818,17 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
             }
         }
         if !session.background.is_empty() {
-            let (desc, start) = &session.background[0];
-            let secs = start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            let first = &session.background[0];
+            let secs = first.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
-            ui.label(RichText::new(format!("⧉ {desc} · {}{more}", crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff)))
-                .on_hover_text(session.background.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join("\n"));
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            let r = ui
+                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", first.desc, crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).sense(Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| t.desc.as_str()).collect::<Vec<_>>().join("\n")));
+            if r.clicked() {
+                inp.tasks_panel = !inp.tasks_panel;
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         if let Some((label, color)) = mode {
             ui.label(RichText::new(label).small().color(color));
@@ -563,13 +837,26 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &InputState) {
         if inp.verbose {
             ui.label(RichText::new("verbose (ctrl+o)").small().color(DIM));
         }
+        let used = ui.min_rect().right().max(left);
+        let path = session.cwd.display().to_string();
+        let galley = ui.painter().layout_no_wrap(path.clone(), egui::FontId::monospace(11.0), DIM);
+        let w = galley.size().x;
+        if right - w < used + 12.0 {
+            return;
+        }
+        let path_rect = egui::Rect::from_min_size(egui::pos2(right - w, top + 2.0), vec2(w, 14.0));
+        ui.painter().galley(path_rect.min, galley, DIM);
+        ui.interact(path_rect, ui.scope_id().with("cwd"), Sense::hover()).on_hover_text(&path);
     });
 }
 
 fn help_panel(ui: &mut Ui) {
     let rows = [
         ("Enter / Shift+Enter, Ctrl+J", "send / newline"),
-        ("Esc", "interrupt Claude, deny a prompt, close a popup"),
+        ("Esc", "stop Claude; close panels and side answers; clear the box; rewind the last prompt into it"),
+        ("/rewind", "pick any earlier prompt; ctrl+enter also restores files"),
+        ("/btw <question>", "side question that doesn't interrupt Claude"),
+        ("/tasks", "background tasks with live output"),
         ("Shift+Tab", "cycle permission mode"),
         ("Alt+P", "switch model"),
         ("Ctrl+O", "verbose tool output"),

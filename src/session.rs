@@ -4,8 +4,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const VISIBLE_REPAINT: Duration = Duration::from_millis(33);
+const HIDDEN_REPAINT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct Img {
@@ -90,6 +95,23 @@ pub struct McpServer {
     pub status: String,
 }
 
+pub struct BgTask {
+    pub id: String,
+    pub desc: String,
+    pub start: std::time::SystemTime,
+}
+
+pub struct SideQuestion {
+    pub question: String,
+    pub answer: Option<String>,
+    pub failed: bool,
+}
+
+pub struct PromptMark {
+    pub pos: usize,
+    pub text: String,
+}
+
 pub struct PermissionRequest {
     pub request_id: String,
     pub tool_name: String,
@@ -110,6 +132,7 @@ enum Incoming {
     Line(String),
     Stderr(String),
     Bash(String, String),
+    History(Vec<Value>),
     Exited,
 }
 
@@ -134,18 +157,30 @@ pub struct Session {
     pub permission_mode: String,
     pub pending: VecDeque<PermissionRequest>,
     pub out_tokens: usize,
-    pub queued: usize,
     pub bash_context: Vec<String>,
     tx: Sender<Incoming>,
     ctx: egui::Context,
     tool_index: HashMap<String, usize>,
     pub tool_started: HashMap<String, Instant>,
-    pub background: Vec<(String, std::time::SystemTime)>,
+    pub background: Vec<BgTask>,
+    pub task_output: HashMap<String, String>,
+    pub side: Vec<SideQuestion>,
+    pub tool_summaries: HashMap<String, String>,
+    pub subagent_progress: HashMap<String, (String, u64)>,
     pub hooks: Vec<(String, String)>,
     pub tool_took: HashMap<String, std::time::Duration>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Receiver<Incoming>,
+    pub rev: u64,
+    pub suggestion: Option<String>,
+    pub sends: u64,
+    pub loading_history: bool,
+    user_marks: Vec<(usize, String)>,
+    queued: std::collections::HashSet<String>,
+    discard_turn: bool,
+    pending_rewind: Option<(String, bool)>,
+    visible: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -178,22 +213,35 @@ impl Session {
             permission_mode: "default".into(),
             pending: VecDeque::new(),
             out_tokens: 0,
-            queued: 0,
             bash_context: Vec::new(),
             tx: tx.clone(),
             ctx: ctx.clone(),
             tool_index: HashMap::new(),
             tool_started: HashMap::new(),
             background: Vec::new(),
+            task_output: HashMap::new(),
+            side: Vec::new(),
+            tool_summaries: HashMap::new(),
+            subagent_progress: HashMap::new(),
             hooks: Vec::new(),
             tool_took: HashMap::new(),
             child: None,
             stdin: None,
             rx,
+            rev: 0,
+            suggestion: None,
+            sends: 0,
+            loading_history: false,
+            user_marks: Vec::new(),
+            queued: std::collections::HashSet::new(),
+            discard_turn: false,
+            pending_rewind: None,
+            visible: Arc::new(AtomicBool::new(true)),
         };
 
         if let Some(id) = resume {
-            session.load_history(id);
+            session.loading_history = true;
+            spawn_history_reader(id.to_string(), tx.clone(), ctx.clone());
         }
 
         let mut cmd = Command::new("claude");
@@ -207,12 +255,14 @@ impl Session {
             "--include-partial-messages",
             "--permission-prompt-tool",
             "stdio",
+            "--prompt-suggestions",
         ]);
         cmd.args(extra_args);
         if let Some(id) = resume {
             cmd.args(["--resume", id]);
         }
         cmd.envs(env.iter().map(|(k, v)| (k, v)));
+        cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -232,42 +282,41 @@ impl Session {
             }
         };
 
+        #[cfg(windows)]
+        close_with_app(&child);
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
         session.stdin = child.stdin.take();
         session.child = Some(child);
 
-        spawn_reader(stdout, tx.clone(), ctx.clone(), Incoming::Line);
-        spawn_reader(stderr, tx.clone(), ctx.clone(), Incoming::Stderr);
+        spawn_reader(stdout, tx.clone(), ctx.clone(), session.visible.clone(), Incoming::Line);
+        spawn_reader(stderr, tx.clone(), ctx.clone(), session.visible.clone(), Incoming::Stderr);
         session.status = Status::Idle;
-        session.write_line(&json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}));
+        session.write_line(&json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize", "promptSuggestions": true}}));
         session.set_remote(true);
         session
     }
 
-    fn load_history(&mut self, id: &str) {
-        let Some(home) = dirs::home_dir() else { return };
-        let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return };
-        for dir in projects.flatten() {
-            let file = dir.path().join(format!("{id}.jsonl"));
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                match v.get("type").and_then(Value::as_str) {
-                    Some("user") => self.on_user(&v, true),
-                    Some("assistant") => self.on_assistant(&v, true),
-                    _ => {}
-                }
-            }
-            self.entries.push(Entry::Info("── resumed ──".into()));
+    fn apply_history(&mut self, lines: Vec<Value>) {
+        self.loading_history = false;
+        if lines.is_empty() {
             return;
         }
+        let live = std::mem::take(&mut self.entries);
+        let live_index = std::mem::take(&mut self.tool_index);
+        let live_marks = std::mem::take(&mut self.user_marks);
+        for v in &lines {
+            match v.get("type").and_then(Value::as_str) {
+                Some("user") => self.on_user(v, true),
+                Some("assistant") => self.on_assistant(v, true),
+                _ => {}
+            }
+        }
+        self.entries.push(Entry::Info("── resumed ──".into()));
+        let offset = self.entries.len();
+        self.tool_index.extend(live_index.into_iter().map(|(id, i)| (id, i + offset)));
+        self.user_marks.extend(live_marks.into_iter().map(|(i, id)| (i + offset, id)));
+        self.entries.extend(live);
     }
 
     pub fn poll(&mut self) -> bool {
@@ -287,6 +336,7 @@ impl Session {
                     ));
                     self.entries.push(Entry::Bash { command, output });
                 }
+                Incoming::History(lines) => self.apply_history(lines),
                 Incoming::Exited => {}
             }
         }
@@ -300,7 +350,14 @@ impl Session {
                 }
             }
         }
+        if changed {
+            self.rev += 1;
+        }
         changed
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
     }
 
     fn on_line(&mut self, line: &str) {
@@ -375,10 +432,11 @@ impl Session {
                             .and_then(Value::as_array)
                             .map(|a| {
                                 a.iter()
-                                    .map(|t| {
-                                        let desc = t.get("description").and_then(Value::as_str).unwrap_or("task").to_string();
-                                        let ms = t.get("start_time").and_then(Value::as_u64).unwrap_or(0);
-                                        (desc, std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+                                    .map(|t| BgTask {
+                                        id: t.get("task_id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                        desc: t.get("description").and_then(Value::as_str).unwrap_or("task").to_string(),
+                                        start: std::time::UNIX_EPOCH
+                                            + std::time::Duration::from_millis(t.get("start_time").and_then(Value::as_u64).unwrap_or(0)),
                                     })
                                     .collect()
                             })
@@ -394,32 +452,63 @@ impl Session {
                         self.hooks.retain(|(h, _)| h != id);
                     }
                     Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
-                    Some("task_notification") | Some("task_started") => {
-                        let text = ["summary", "description", "message"]
-                            .iter()
-                            .find_map(|k| v.get(*k).and_then(Value::as_str))
-                            .unwrap_or_default();
-                        if !text.is_empty() {
-                            self.entries.push(Entry::Info(format!("⧉ {text}")));
-                        }
-                    }
                     _ => {}
                 }
             }
-            Some("stream_event") => self.on_stream_event(&v["event"]),
+            Some("tool_progress") => {
+                if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
+                    let name = v.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                    let secs = v.get("elapsed_time_seconds").and_then(Value::as_f64).unwrap_or(0.0) as u64;
+                    self.subagent_progress.insert(parent.to_string(), (name, secs));
+                }
+            }
+            Some("tool_use_summary") => {
+                let summary = v.get("summary").and_then(Value::as_str).unwrap_or_default().to_string();
+                for id in v.get("preceding_tool_use_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    self.tool_summaries.insert(id.to_string(), summary.clone());
+                }
+            }
+            Some("command_lifecycle") => {
+                let id = v.get("command_uuid").and_then(Value::as_str).unwrap_or_default().to_string();
+                match v.get("state").and_then(Value::as_str) {
+                    Some("queued") => {
+                        self.queued.insert(id);
+                    }
+                    Some("started") => {
+                        self.queued.remove(&id);
+                        self.mark_remote_turn();
+                    }
+                    _ => {
+                        self.queued.remove(&id);
+                    }
+                }
+            }
+            Some("result") if self.discard_turn => {
+                self.discard_turn = false;
+                self.live_text.clear();
+                self.status = Status::Idle;
+                self.busy_since = None;
+                self.send_pending_rewind();
+            }
+            Some("stream_event" | "assistant" | "user" | "prompt_suggestion") if self.discard_turn => {}
+            Some("stream_event") => {
+                self.mark_remote_turn();
+                self.on_stream_event(&v["event"]);
+            }
+            Some("prompt_suggestion") => {
+                self.suggestion = v.get("suggestion").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+            }
             Some("assistant") => {
+                self.suggestion = None;
+                self.mark_remote_turn();
                 self.live_text.clear();
                 self.on_assistant(&v, false);
             }
             Some("user") => self.on_user(&v, false),
             Some("result") => {
                 self.live_text.clear();
-                if self.queued > 0 {
-                    self.queued -= 1;
-                } else {
-                    self.status = Status::Idle;
-                    self.busy_since = None;
-                }
+                self.status = Status::Idle;
+                self.busy_since = None;
                 self.unseen = true;
                 if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                     let msg = v.get("result").and_then(Value::as_str).unwrap_or("error");
@@ -498,6 +587,15 @@ impl Session {
     }
 
     fn on_user(&mut self, v: &Value, from_history: bool) {
+        let before = self.entries.len();
+        self.on_user_message(v, from_history);
+        let Some(uuid) = v.get("uuid").and_then(Value::as_str) else { return };
+        if let Some(k) = (before..self.entries.len()).find(|&k| matches!(self.entries[k], Entry::User { .. })) {
+            self.user_marks.push((k, uuid.to_string()));
+        }
+    }
+
+    fn on_user_message(&mut self, v: &Value, from_history: bool) {
         if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
             return;
         }
@@ -518,9 +616,12 @@ impl Session {
             match b.get("type").and_then(Value::as_str) {
                 Some("tool_result") => {
                     let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
-                    let result = parse_tool_result(b);
+                    let mut result = parse_tool_result(b);
                     match self.tool_index.get(id).and_then(|&i| self.entries.get_mut(i)) {
-                        Some(Entry::Tool { result: slot, .. }) => {
+                        Some(Entry::Tool { result: slot, name, input, .. }) => {
+                            if name == "SendUserFile" && !result.is_error {
+                                result.images.extend(sent_file_images(input, &self.cwd));
+                            }
                             *slot = Some(result);
                             if let Some(t) = self.tool_started.get(id) {
                                 self.tool_took.insert(id.to_string(), t.elapsed());
@@ -561,6 +662,8 @@ impl Session {
     }
 
     pub fn send(&mut self, text: String, images: Vec<(Img, &'static str)>) {
+        self.suggestion = None;
+        self.sends += 1;
         let mut content = Vec::new();
         let context: Vec<String> = std::mem::take(&mut self.bash_context);
         for c in &context {
@@ -573,14 +676,15 @@ impl Session {
         if !text.is_empty() {
             content.push(json!({"type": "text", "text": text}));
         }
-        let msg = json!({"type": "user", "message": {"role": "user", "content": content}});
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let msg = json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}});
         if !self.write_line(&msg) {
             self.entries.push(Entry::Error("Claude is not running".into()));
             return;
         }
+        self.user_marks.push((self.entries.len(), uuid));
         self.entries.push(Entry::User { text, images: images.into_iter().map(|(i, _)| i).collect() });
         if self.status == Status::Busy {
-            self.queued += 1;
             return;
         }
         self.status = Status::Busy;
@@ -588,21 +692,117 @@ impl Session {
         self.busy_since = Some(Instant::now());
     }
 
+    pub fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn is_queued_entry(&self, index: usize) -> bool {
+        !self.queued.is_empty() && self.user_marks.iter().any(|(k, id)| *k == index && self.queued.contains(id))
+    }
+
+    pub fn rewinding(&self) -> bool {
+        self.pending_rewind.is_some()
+    }
+
+    pub fn prompts(&self) -> Vec<PromptMark> {
+        self.user_marks
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, (index, _))| match self.entries.get(*index) {
+                Some(Entry::User { text, images }) => {
+                    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+                    let text = if first.is_empty() { format!("[{} image(s)]", images.len()) } else { first.to_string() };
+                    Some(PromptMark { pos, text })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn rewind_last(&mut self) -> Option<String> {
+        let last = self.user_marks.len().checked_sub(1)?;
+        self.rewind_to(last, false)
+    }
+
+    pub fn rewind_to(&mut self, pos: usize, restore_files: bool) -> Option<String> {
+        if self.pending_rewind.is_some() || pos >= self.user_marks.len() {
+            return None;
+        }
+        let (index, uuid) = self.user_marks[pos].clone();
+        self.user_marks.truncate(pos);
+        let text = match self.entries.get(index) {
+            Some(Entry::User { text, .. }) => text.clone(),
+            _ => String::new(),
+        };
+        if self.status == Status::Busy {
+            self.control(json!({"subtype": "interrupt"}));
+            while !self.pending.is_empty() {
+                self.answer_permission(false, None, false, "The user rewound this prompt.");
+            }
+            self.discard_turn = true;
+        }
+        self.entries.truncate(index);
+        self.tool_index.retain(|_, i| *i < index);
+        self.live_text.clear();
+        self.suggestion = None;
+        self.hooks.clear();
+        self.pending_rewind = Some((uuid, restore_files));
+        if !self.discard_turn {
+            self.send_pending_rewind();
+        }
+        self.rev += 1;
+        Some(text)
+    }
+
+    fn send_pending_rewind(&mut self) {
+        let Some((uuid, restore_files)) = self.pending_rewind.clone() else { return };
+        if restore_files {
+            self.control_as("rewind_files", json!({"subtype": "rewind_files", "user_message_id": uuid}));
+        }
+        self.control_as("rewind", json!({"subtype": "rewind_conversation", "target_message_uuid": uuid}));
+    }
+
+    fn control_as(&mut self, request_id: &str, request: Value) {
+        self.write_line(&json!({"type": "control_request", "request_id": request_id, "request": request}));
+    }
+
+    pub fn ask_side(&mut self, question: String) {
+        let history: Vec<Value> = self
+            .side
+            .iter()
+            .filter_map(|q| Some(json!({"question": q.question, "response": q.answer.as_ref()?})))
+            .collect();
+        let id = format!("side:{}", self.side.len());
+        self.control_as(&id, json!({"subtype": "side_question", "question": question, "history": history}));
+        self.side.push(SideQuestion { question, answer: None, failed: false });
+    }
+
+    pub fn request_task_output(&mut self, task_id: &str) {
+        self.control_as(&format!("task-out:{task_id}"), json!({"subtype": "get_task_output", "task_id": task_id}));
+    }
+
+    pub fn stop_task(&mut self, task_id: &str) {
+        self.control_as(&format!("task-stop:{task_id}"), json!({"subtype": "stop_task", "task_id": task_id}));
+    }
+
+    pub fn mcp_reconnect(&mut self, server: &str) {
+        self.control_as("mcp-change", json!({"subtype": "mcp_reconnect", "serverName": server}));
+        self.control_as("mcp_status", json!({"subtype": "mcp_status"}));
+    }
+
+    pub fn mcp_toggle(&mut self, server: &str, enabled: bool) {
+        self.control_as("mcp-change", json!({"subtype": "mcp_toggle", "serverName": server, "enabled": enabled}));
+        self.control_as("mcp_status", json!({"subtype": "mcp_status"}));
+    }
+
     pub fn interrupt(&mut self) {
         if self.status != Status::Busy {
             return;
         }
-        let msg = json!({
-            "type": "control_request",
-            "request_id": uuid::Uuid::new_v4().to_string(),
-            "request": {"subtype": "interrupt"}
-        });
-        self.write_line(&msg);
+        self.control(json!({"subtype": "interrupt"}));
         while !self.pending.is_empty() {
             self.answer_permission(false, None, false, "The user interrupted.");
         }
-        self.queued = 0;
-        self.entries.push(Entry::Info("Interrupted by user".into()));
     }
 
     pub fn answer_permission(&mut self, allow: bool, updated_input: Option<Value>, always: bool, message: &str) {
@@ -717,6 +917,60 @@ impl Session {
 
     fn on_control_response(&mut self, v: &Value) {
         let r = &v["response"];
+        let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let error = r.get("error").and_then(Value::as_str).map(str::to_string);
+        if let Some(k) = request_id.strip_prefix("side:").and_then(|k| k.parse::<usize>().ok()) {
+            if let Some(q) = self.side.get_mut(k) {
+                match r.pointer("/response/response").and_then(Value::as_str) {
+                    Some(answer) => q.answer = Some(answer.to_string()),
+                    None => {
+                        q.failed = true;
+                        q.answer = Some(error.unwrap_or_else(|| "no answer".into()));
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(task) = request_id.strip_prefix("task-out:") {
+            if let Some(out) = r.pointer("/response/output").and_then(Value::as_str) {
+                self.task_output.insert(task.to_string(), out.to_string());
+            }
+            return;
+        }
+        if request_id.starts_with("task-stop:") || request_id == "mcp-change" {
+            if let Some(e) = error {
+                self.entries.push(Entry::Error(e));
+            }
+            return;
+        }
+        if request_id == "mcp_status" {
+            if let Some(list) = r.pointer("/response/mcpServers").and_then(Value::as_array) {
+                self.mcp_servers = list
+                    .iter()
+                    .map(|m| McpServer {
+                        name: m.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        status: m.get("status").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    })
+                    .collect();
+            }
+            return;
+        }
+        if request_id == "rewind_files" {
+            let ok = r.pointer("/response/canRewind").and_then(Value::as_bool) == Some(true);
+            if !ok {
+                let why = r.pointer("/response/error").and_then(Value::as_str).map(str::to_string).or(error).unwrap_or_else(|| "unknown error".into());
+                self.entries.push(Entry::Error(format!("Files not restored: {why}")));
+            }
+            return;
+        }
+        if request_id == "rewind" {
+            self.pending_rewind = None;
+            if r.pointer("/response/rewound").and_then(Value::as_bool) != Some(true) {
+                let why = r.pointer("/response/error").or_else(|| r.get("error")).and_then(Value::as_str).unwrap_or("unknown error");
+                self.entries.push(Entry::Error(format!("Rewind failed: {why}. Claude still has the removed prompt in its context.")));
+            }
+            return;
+        }
         if r.get("request_id").and_then(Value::as_str) == Some("rc") {
             match r.pointer("/response/session_url").and_then(Value::as_str) {
                 Some(url) => self.remote_url = Some(url.to_string()),
@@ -813,7 +1067,8 @@ pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
 }
 
 pub fn list_sessions(cwd: &Path, limit: usize) -> Vec<PastSession> {
-    use std::io::{Read, Seek, SeekFrom};
+    type Parsed = HashMap<PathBuf, (std::time::SystemTime, u64, Option<PastSession>)>;
+    static PARSED: std::sync::Mutex<Option<Parsed>> = std::sync::Mutex::new(None);
     let Some(dir) = project_dir(cwd) else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut files: Vec<(PathBuf, std::fs::Metadata)> = rd
@@ -827,66 +1082,104 @@ pub fn list_sessions(cwd: &Path, limit: usize) -> Vec<PastSession> {
         if out.len() >= limit {
             break;
         }
-        let Ok(mut f) = std::fs::File::open(&path) else { continue };
-        let len = meta.len();
-        let mut head = vec![0u8; len.min(262_144) as usize];
-        if f.read_exact(&mut head).is_err() {
-            continue;
-        }
-        let mut tail = Vec::new();
-        if len > 262_144 {
-            let start = len.saturating_sub(262_144).max(262_144);
-            if f.seek(SeekFrom::Start(start)).is_ok() {
-                let _ = f.read_to_end(&mut tail);
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let cached = PARSED
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .get(&path)
+            .filter(|(m, len, _)| *m == modified && *len == meta.len())
+            .map(|(_, _, s)| s.clone());
+        let parsed = match cached {
+            Some(s) => s,
+            None => {
+                let s = parse_session_file(&path, &meta);
+                PARSED.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.clone(), (modified, meta.len(), s.clone()));
+                s
             }
+        };
+        if let Some(s) = parsed {
+            out.push(s);
         }
-        let mut prompt = String::new();
-        let mut ai_title = String::new();
-        let mut custom_title = String::new();
-        for chunk in [&head, &tail] {
-            for line in String::from_utf8_lossy(chunk).lines() {
-                if line.contains("\"aiTitle\"") || line.contains("\"customTitle\"") {
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if let Some(t) = v.get("aiTitle").and_then(Value::as_str) {
-                            ai_title = t.to_string();
-                        }
-                        if let Some(t) = v.get("customTitle").and_then(Value::as_str) {
-                            custom_title = t.to_string();
-                        }
-                    }
-                }
-                if prompt.is_empty() && line.starts_with("{\"") && line.contains("\"type\":\"user\"") {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-                    if v.get("isMeta").and_then(Value::as_bool) == Some(true) || v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                        continue;
-                    }
-                    let text = match v.pointer("/message/content") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Array(a)) => a
-                            .iter()
-                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                            .filter_map(|b| b.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        _ => String::new(),
-                    };
-                    if !text.trim().is_empty() && !is_internal_user_text(&text) {
-                        prompt = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    }
-                }
-            }
-        }
-        if prompt.is_empty() && ai_title.is_empty() && custom_title.is_empty() {
-            continue;
-        }
-        let id = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let title = if !custom_title.is_empty() { custom_title } else { ai_title };
-        out.push(PastSession { id, title, prompt, modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH), size: len });
     }
     out
 }
 
+fn parse_session_file(path: &Path, meta: &std::fs::Metadata) -> Option<PastSession> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return None };
+    let len = meta.len();
+    let mut head = vec![0u8; len.min(262_144) as usize];
+    if f.read_exact(&mut head).is_err() {
+        return None;
+    }
+    let mut tail = Vec::new();
+    if len > 262_144 {
+        let start = len.saturating_sub(262_144).max(262_144);
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = f.read_to_end(&mut tail);
+        }
+    }
+    let mut prompt = String::new();
+    let mut ai_title = String::new();
+    let mut custom_title = String::new();
+    for chunk in [&head, &tail] {
+        for line in String::from_utf8_lossy(chunk).lines() {
+            if line.contains("\"aiTitle\"") || line.contains("\"customTitle\"") {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    if let Some(t) = v.get("aiTitle").and_then(Value::as_str) {
+                        ai_title = t.to_string();
+                    }
+                    if let Some(t) = v.get("customTitle").and_then(Value::as_str) {
+                        custom_title = t.to_string();
+                    }
+                }
+            }
+            if prompt.is_empty() && line.starts_with("{\"") && line.contains("\"type\":\"user\"") {
+                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                if v.get("isMeta").and_then(Value::as_bool) == Some(true) || v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let text = match v.pointer("/message/content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                if !text.trim().is_empty() && !is_internal_user_text(&text) {
+                    prompt = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+            }
+        }
+    }
+    if prompt.is_empty() && ai_title.is_empty() && custom_title.is_empty() {
+        return None;
+    }
+    let id = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let title = if !custom_title.is_empty() { custom_title } else { ai_title };
+    Some(PastSession { id, title, prompt, modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH), size: len })
+}
+
 pub fn transcript_exists(id: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<HashMap<String, (bool, Instant)>>> = std::sync::Mutex::new(None);
+    const MISS_TTL: Duration = Duration::from_secs(5);
+    let mut seen = SEEN.lock().unwrap();
+    let seen = seen.get_or_insert_with(HashMap::new);
+    if let Some(&(found, at)) = seen.get(id) {
+        if found || at.elapsed() < MISS_TTL {
+            return found;
+        }
+    }
+    let found = scan_for_transcript(id);
+    seen.insert(id.to_string(), (found, Instant::now()));
+    found
+}
+
+fn scan_for_transcript(id: &str) -> bool {
     let Some(home) = dirs::home_dir() else { return false };
     let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return false };
     projects.flatten().any(|d| d.path().join(format!("{id}.jsonl")).is_file())
@@ -945,6 +1238,23 @@ fn is_internal_user_text(t: &str) -> bool {
         || t.starts_with("Caveat:")
 }
 
+fn sent_file_images(input: &Value, cwd: &Path) -> Vec<Img> {
+    input
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|p| {
+            let path = PathBuf::from(p);
+            let path = if path.is_absolute() { path } else { cwd.join(path) };
+            let media = media_for_path(&path)?;
+            let bytes = std::fs::read(&path).ok().filter(|b| b.len() < 30_000_000)?;
+            Some(Img::from_bytes(bytes, ext_for_media(media)))
+        })
+        .collect()
+}
+
 fn image_from_block(b: &Value) -> Option<Img> {
     let src = b.get("source")?;
     let data = src.get("data")?.as_str()?;
@@ -973,13 +1283,82 @@ fn parse_tool_result(b: &Value) -> ToolResult {
         }
         _ => {}
     }
-    ToolResult { text, images, is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false) }
+    ToolResult { text: cap_result_text(text), images, is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false) }
+}
+
+const RESULT_TEXT_KEEP: usize = 60_000;
+
+fn cap_result_text(mut text: String) -> String {
+    if text.len() <= RESULT_TEXT_KEEP {
+        return text;
+    }
+    let mut cut = RESULT_TEXT_KEEP;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let dropped = text.len() - cut;
+    text.truncate(cut);
+    text.push_str(&format!("\n… {dropped} more bytes not kept"));
+    text
+}
+
+#[cfg(windows)]
+fn close_with_app(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .ok()?;
+        Some(job.0 as usize)
+    });
+    let Some(job) = *job else { return };
+    unsafe {
+        let _ = AssignProcessToJobObject(HANDLE(job as *mut std::ffi::c_void), HANDLE(child.as_raw_handle()));
+    }
+}
+
+fn spawn_history_reader(id: String, tx: Sender<Incoming>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let lines = read_history(&id);
+        let _ = tx.send(Incoming::History(lines));
+        ctx.request_repaint();
+    });
+}
+
+fn read_history(id: &str) -> Vec<Value> {
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return Vec::new() };
+    for dir in projects.flatten() {
+        let Ok(text) = std::fs::read_to_string(dir.path().join(format!("{id}.jsonl"))) else { continue };
+        return text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v.get("isSidechain").and_then(Value::as_bool) != Some(true))
+            .filter(|v| v.get("isMeta").and_then(Value::as_bool) != Some(true))
+            .filter(|v| matches!(v.get("type").and_then(Value::as_str), Some("user" | "assistant")))
+            .collect();
+    }
+    Vec::new()
 }
 
 fn spawn_reader<R: std::io::Read + Send + 'static>(
     stream: R,
     tx: Sender<Incoming>,
     ctx: egui::Context,
+    visible: Arc<AtomicBool>,
     wrap: fn(String) -> Incoming,
 ) {
     std::thread::spawn(move || {
@@ -989,7 +1368,8 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
             if tx.send(wrap(line)).is_err() {
                 return;
             }
-            ctx.request_repaint();
+            let delay = if visible.load(Ordering::Relaxed) { VISIBLE_REPAINT } else { HIDDEN_REPAINT };
+            ctx.request_repaint_after(delay);
         }
         let _ = tx.send(Incoming::Exited);
         ctx.request_repaint();

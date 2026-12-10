@@ -328,12 +328,14 @@ impl Link {
                 sec.format.underline = egui::Stroke::new(1.0, link_color);
             }
             let ctrl = ui.input(|i| i.modifiers.ctrl);
+            let is_file = destination.starts_with("file:///");
             let shown = destination.strip_prefix("file:///").unwrap_or(&destination).to_string();
+            let hint = if is_file { "Click to view" } else { "Ctrl+click to open" };
             let r = ui
                 .add(egui::Label::new(layout_job).sense(egui::Sense::click()))
-                .on_hover_cursor(if ctrl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
-                .on_hover_text(format!("{shown}\nCtrl+click to open"));
-            if r.clicked() && ctrl {
+                .on_hover_cursor(if ctrl || is_file { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+                .on_hover_text(format!("{shown}\n{hint}"));
+            if r.clicked() && (ctrl || is_file) {
                 open_target(ui.ctx(), &destination);
             }
             r
@@ -1657,8 +1659,8 @@ pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
 
 pub fn open_target(ctx: &egui::Context, target: &str) {
     match target.strip_prefix("file:///") {
-        Some(path) => {
-            let _ = std::process::Command::new("explorer.exe").arg(path.replace('/', "\\")).spawn();
+        Some(_) => {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("claude-grid-open-file"), target.to_string()));
         }
         None => ctx.open_url(egui::OpenUrl::new_tab(target)),
     }
