@@ -27,7 +27,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Claude Grid")
+            .with_title("Coterminal")
             .with_inner_size([1600.0, 1000.0])
             .with_min_inner_size([800.0, 500.0])
             .with_drag_and_drop(true)
@@ -36,7 +36,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Claude Grid",
+        "Coterminal",
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -48,7 +48,7 @@ fn main() -> eframe::Result {
 
 fn setup_style(ctx: &egui::Context) {
     fonts::install(ctx, fonts::Font::Cascadia);
-    let native = std::env::var_os("CLAUDE_GRID_EGUI_TEXT").is_none();
+    let native = std::env::var_os("COTERMINAL_EGUI_TEXT").is_none() && std::env::var_os("CLAUDE_GRID_EGUI_TEXT").is_none();
     let rasterizer = if native { dwrite::rasterizer() } else { None };
 
     let mut visuals = egui::Visuals::dark();

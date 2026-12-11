@@ -1,4 +1,4 @@
-<h1 align="center">Claude Grid</h1>
+<h1 align="center">Coterminal</h1>
 
 <p align="center">
   <b>Run a whole team of Claude Code sessions side by side in one fast, native Windows app.</b><br>
@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero.png" alt="Claude Grid with three panes in one tab" width="900">
+  <img src="docs/hero.png" alt="Coterminal with three panes in one tab" width="900">
 </p>
 
 ---
@@ -15,7 +15,7 @@
 
 Claude Code is at its best when you run several sessions at once: one refactoring, one writing tests, one answering questions about the codebase. Doing that in terminal tabs means constantly checking which one has finished and which one is stuck on a permission prompt.
 
-Claude Grid puts every session on screen at once and tells you which ones need you.
+Coterminal puts every session on screen at once and tells you which ones need you.
 
 - **Native and fast.** Rust and [egui](https://github.com/emilk/egui), GPU rendered, with DirectWrite text. No Electron, no web view.
 - **Not a terminal emulator.** Each pane talks to `claude` over its streaming JSON interface, so replies render as real Markdown, tables, diffs and images instead of escape codes.
@@ -37,6 +37,7 @@ Claude Grid puts every session on screen at once and tells you which ones need y
 - **Drag a pane onto the tab strip** to move it to another tab, or onto empty strip space to give it a tab of its own. The running Claude moves with it.
 - **Drag a tab out of the strip** (or right-click → *Move to its own window*) to detach it into a separate window, ideal for a second monitor. Drag the window back onto the strip to dock it.
 - Panes can be dragged between windows. Window positions are remembered.
+- **Open in Coterminal** from Explorer's right-click menu (switch it on in Settings). If the app is already running, the folder opens as a new tab in that window.
 
 ### Always know who needs you
 
@@ -95,13 +96,13 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 **Build and run**
 
 ```powershell
-git clone https://github.com/CheersLoveDani/claude-grid.git
-cd claude-grid
+git clone https://github.com/CheersLoveDani/coterminal.git
+cd coterminal
 cargo build --release
-.\target\release\claude-grid.exe
+.\target\release\coterminal.exe
 ```
 
-Click **+** to add a tab and pick a project folder. Press `Enter` in a pane to start a new Claude, or choose a recent conversation to resume it.
+Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project`. Press `Enter` in a pane to start a new Claude, or choose a recent conversation to resume it.
 
 ## Keyboard shortcuts
 
@@ -126,12 +127,13 @@ Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
 
 ## Configuration
 
-Everything is saved to `%APPDATA%\claude-grid\state.json` as you go. Set `CLAUDE_GRID_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
+Everything is saved to `%APPDATA%\coterminal\state.json` as you go. Set `COTERMINAL_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
 
 Command-line flags:
 
 | Flag | Effect |
 |---|---|
+| `<folder>` | Open a tab for this folder, in the running window if there is one |
 | `--prompt "<text>"` | Start a Claude in the first pane and send it this prompt |
 | `--resume-last` | Reopen the saved conversations in the active tab |
 | `--settings` | Open with the Settings window showing |
@@ -146,7 +148,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose
        --include-partial-messages --permission-prompt-tool stdio
 ```
 
-plus your launch options, in the tab's folder. Claude Grid reads the event stream, renders it, and answers permission requests from the UI. `CLAUDE_TAB` and `CLAUDE_INSTANCE` are set in each session's environment so hooks and status lines can tell panes apart.
+plus your launch options, in the tab's folder. Coterminal reads the event stream, renders it, and answers permission requests from the UI. `CLAUDE_TAB` and `CLAUDE_INSTANCE` are set in each session's environment so hooks and status lines can tell panes apart.
 
 The source is small enough to read in an afternoon:
 
@@ -161,7 +163,7 @@ The source is small enough to read in an afternoon:
 
 ## Status
 
-Windows only for now: text rendering and a few window behaviours use Win32 directly. The project is young and moves quickly, so expect rough edges and please [open an issue](https://github.com/CheersLoveDani/claude-grid/issues) when you hit one.
+Windows only for now: text rendering and a few window behaviours use Win32 directly. The project is young and moves quickly, so expect rough edges and please [open an issue](https://github.com/CheersLoveDani/coterminal/issues) when you hit one.
 
 ## Contributing
 
@@ -169,9 +171,9 @@ Issues and pull requests are welcome. Run `cargo test` before sending a PR, and 
 
 ## Credits
 
-- Claude Grid was created by [ZiggyGameDev](https://github.com/ZiggyGameDev/claude-grid). This fork adds flexible layouts, detachable windows, themes, attention highlighting, launch options and rebindable shortcuts.
+- Coterminal began as [Claude Grid](https://github.com/ZiggyGameDev/claude-grid) by ZiggyGameDev. This fork adds flexible layouts, detachable windows, themes, attention highlighting, launch options and rebindable shortcuts.
 - Built on [egui](https://github.com/emilk/egui) and [egui_commonmark](https://github.com/lampsitter/egui_commonmark).
 - Bundles [Cascadia Mono](https://github.com/microsoft/cascadia-code) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License.
 - Theme palettes follow the published colours of Dracula, Nord, Solarized, Gruvbox, Tokyo Night and Catppuccin.
 
-Claude Grid is an independent project. It is not affiliated with or endorsed by Anthropic, Microsoft, Apple, JetBrains, GitHub or any other company whose products inspired a theme.
+Coterminal is an independent project. It is not affiliated with or endorsed by Anthropic, Microsoft, Apple, JetBrains, GitHub or any other company whose products inspired a theme.

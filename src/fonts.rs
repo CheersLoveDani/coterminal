@@ -26,7 +26,7 @@ fn system(file: &str) -> Option<PathBuf> {
 
 /// DirectWrite wants a file, so bundled faces are unpacked once into the cache folder.
 fn bundled(name: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let dir = dirs::cache_dir()?.join("claude-grid").join("fonts");
+    let dir = dirs::cache_dir()?.join("coterminal").join("fonts");
     let path = dir.join(name);
     if std::fs::metadata(&path).map(|m| m.len() != bytes.len() as u64).unwrap_or(true) {
         std::fs::create_dir_all(&dir).ok()?;

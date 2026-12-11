@@ -1,4 +1,4 @@
-//! One window per state file, and the Explorer "Open in Claude Grid" entry.
+//! One window per state file, and the Explorer "Open in Coterminal" entry.
 //!
 //! When a folder is opened while the app is already running, the new process drops a small
 //! request file next to the state file and exits; the running app picks it up and opens a tab.
@@ -67,7 +67,7 @@ pub fn watch(config: &Path, ctx: &egui::Context) -> Inbox {
 }
 
 /// Right-clicking a folder, and right-clicking the empty space inside one.
-const MENU_KEYS: [(&str, &str); 2] = [(r"HKCU\Software\Classes\Directory\shell\ClaudeGrid", "%1"), (r"HKCU\Software\Classes\Directory\Background\shell\ClaudeGrid", "%V")];
+const MENU_KEYS: [(&str, &str); 2] = [(r"HKCU\Software\Classes\Directory\shell\Coterminal", "%1"), (r"HKCU\Software\Classes\Directory\Background\shell\Coterminal", "%V")];
 
 fn reg(args: &[&str]) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -90,7 +90,7 @@ pub fn set_menu(on: bool) -> bool {
     let exe = exe.display().to_string();
     MENU_KEYS.iter().all(|(key, arg)| {
         if on {
-            reg(&["add", key, "/ve", "/d", "Open in Claude Grid", "/f"])
+            reg(&["add", key, "/ve", "/d", "Open in Coterminal", "/f"])
                 && reg(&["add", key, "/v", "Icon", "/d", &exe, "/f"])
                 && reg(&["add", &format!(r"{key}\command"), "/ve", "/d", &format!("\"{exe}\" \"{arg}\""), "/f"])
         } else {

@@ -894,7 +894,7 @@ pub fn open_target(ctx: &egui::Context, target: &str) {
     }
 }
 
-const OPEN_FILE_KEY: &str = "claude-grid-open-file";
+const OPEN_FILE_KEY: &str = "coterminal-open-file";
 const VIEWER_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn request_open_file(ctx: &egui::Context, target: &str) {

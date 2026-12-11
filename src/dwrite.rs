@@ -77,7 +77,7 @@ pub fn rasterizer() -> Option<GlyphRasterizer> {
     egui_wgpu::set_text_gamma(gamma_ratios(engine.gamma), engine.contrast);
     let engine = Arc::new(Mutex::new(engine));
     let _ = ENGINE.set(engine.clone());
-    let rasterizer = GlyphRasterizer::new("claude_grid::dwrite", move |req: &GlyphRasterizerRequest<'_>| {
+    let rasterizer = GlyphRasterizer::new("coterminal::dwrite", move |req: &GlyphRasterizerRequest<'_>| {
         let engine = engine.lock().ok()?;
         unsafe { engine.rasterize(req) }
     });

@@ -253,10 +253,23 @@ fn rand_id() -> u64 {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("CLAUDE_GRID_CONFIG") {
-        return PathBuf::from(p);
+    // CLAUDE_GRID_CONFIG is the name from before the app was renamed.
+    for var in ["COTERMINAL_CONFIG", "CLAUDE_GRID_CONFIG"] {
+        if let Some(p) = std::env::var_os(var) {
+            return PathBuf::from(p);
+        }
     }
-    dirs::config_dir().unwrap_or_default().join("claude-grid").join("state.json")
+    let base = dirs::config_dir().unwrap_or_default();
+    let path = base.join("coterminal").join("state.json");
+    // Carry settings over from the old name the first time.
+    let old = base.join("claude-grid").join("state.json");
+    if !path.exists() && old.exists() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::copy(&old, &path);
+    }
+    path
 }
 
 #[derive(Default)]
@@ -1479,7 +1492,7 @@ impl App {
                     widgets::section(ui, "Windows", "");
                     widgets::row(ui, "Explorer menu", |ui| {
                         let mut on = *self.explorer_menu.get_or_insert_with(crate::instance::menu_registered);
-                        if widgets::toggle(ui, &mut on, "\"Open in Claude Grid\" when you right-click a folder") {
+                        if widgets::toggle(ui, &mut on, "\"Open in Coterminal\" when you right-click a folder") {
                             self.explorer_menu = Some(if crate::instance::set_menu(on) { on } else { !on });
                         }
                     });
@@ -1710,7 +1723,7 @@ impl App {
         self.geom.retain(|id, _| ids.contains(id));
         for id in ids {
             let Some(index) = self.tabs.iter().position(|t| t.cfg.id == id) else { continue };
-            let title = format!("{} · Claude Grid", self.tabs[index].cfg.name);
+            let title = format!("{} · Coterminal", self.tabs[index].cfg.name);
             let saved = self.tabs[index].cfg.window;
             let [x, y, w, h] = self.geom.entry(id).or_insert(saved).unwrap_or([f32::NAN, f32::NAN, 1100.0, 760.0]);
             let mut builder = egui::ViewportBuilder::default();

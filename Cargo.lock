@@ -656,26 +656,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "claude-grid"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "base64",
- "dirs",
- "eframe",
- "egui",
- "egui-wgpu",
- "egui_commonmark",
- "egui_extras",
- "image",
- "rfd",
- "serde",
- "serde_json",
- "uuid",
- "windows 0.61.3",
-]
-
-[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -776,6 +756,26 @@ dependencies = [
  "bitflags 1.3.2",
  "core-foundation",
  "libc",
+]
+
+[[package]]
+name = "coterminal"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "egui_commonmark",
+ "egui_extras",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "uuid",
+ "windows 0.61.3",
 ]
 
 [[package]]
