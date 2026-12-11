@@ -252,7 +252,7 @@ fn rand_id() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("CLAUDE_GRID_CONFIG") {
         return PathBuf::from(p);
     }
@@ -479,6 +479,10 @@ pub struct App {
     /// The tab the dragged pane belongs to.
     drag_tab: u64,
     drop_tab: Option<TabDrop>,
+    /// Folders to open, from the command line or from later launches.
+    inbox: crate::instance::Inbox,
+    /// Whether Explorer's right-click entry is installed; looked up when Settings first shows it.
+    explorer_menu: Option<bool>,
     cross: Option<CrossHint>,
     /// The tab the main window shows, kept while a detached window is being drawn.
     main_active: usize,
@@ -542,6 +546,12 @@ impl App {
             drag: None,
             drag_tab: 0,
             drop_tab: None,
+            inbox: {
+                let inbox = crate::instance::watch(&config_path(), ctx);
+                inbox.lock().unwrap().extend(crate::instance::folder_arg());
+                inbox
+            },
+            explorer_menu: None,
             cross: None,
             main_active: 0,
             goto: None,
@@ -1466,6 +1476,17 @@ impl App {
                         widgets::toggle(ui, &mut self.flash_taskbar, "Flash the taskbar");
                     });
 
+                    widgets::section(ui, "Windows", "");
+                    widgets::row(ui, "Explorer menu", |ui| {
+                        let mut on = *self.explorer_menu.get_or_insert_with(crate::instance::menu_registered);
+                        if widgets::toggle(ui, &mut on, "\"Open in Claude Grid\" when you right-click a folder") {
+                            self.explorer_menu = Some(if crate::instance::set_menu(on) { on } else { !on });
+                        }
+                    });
+                    widgets::row(ui, "", |ui| {
+                        ui.label(RichText::new("On Windows 11 it is under \"Show more options\". Opening a folder adds a tab to this window.").small().color(dim()));
+                    });
+
                     widgets::section(ui, "Shortcuts", "Click a shortcut, then press the new keys. Escape cancels.");
                     for (k, (id, label, _)) in keys::ACTIONS.iter().enumerate() {
                         widgets::row(ui, label, |ui| {
@@ -1834,6 +1855,27 @@ impl App {
         self.transcript_rects = main_transcripts;
         self.active = main_active.min(self.tabs.len().saturating_sub(1));
         dock
+    }
+
+    /// Show the tab for `dir`, creating one if there isn't any, and bring the window forward.
+    fn open_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']));
+        match self.tabs.iter().position(|t| same(&t.cfg.cwd, &dir)) {
+            Some(i) if self.tabs[i].cfg.detached => ctx.send_viewport_cmd_to(detached_id(self.tabs[i].cfg.id), egui::ViewportCommand::Focus),
+            Some(i) => {
+                self.active = i;
+                self.dirty = true;
+            }
+            None => {
+                let cfg = new_tab_config(&dir, self.tabs.len(), self.default_panes);
+                self.tabs.push(Tab::new(cfg));
+                self.active = self.tabs.len() - 1;
+                self.dirty = true;
+            }
+        }
+        self.focus_input = true;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
     fn add_tab(&mut self) {
@@ -2969,6 +3011,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.transcript_rects.clear();
+        let requests = std::mem::take(&mut *self.inbox.lock().unwrap());
+        for dir in requests {
+            self.open_folder(dir, &ctx);
+        }
         self.fix_active();
         self.main_active = self.active;
         if self.drag.is_none() {

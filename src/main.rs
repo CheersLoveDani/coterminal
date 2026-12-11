@@ -6,6 +6,7 @@ mod feed;
 mod fonts;
 mod footer;
 mod icons;
+mod instance;
 mod keys;
 mod layout;
 mod os;
@@ -15,6 +16,15 @@ mod view;
 mod widgets;
 
 fn main() -> eframe::Result {
+    // Opened on a folder while already running: hand the folder to that window and leave.
+    let config = app::config_path();
+    if !instance::claim(&config) {
+        if let Some(folder) = instance::folder_arg() {
+            if instance::send(&config, &folder) {
+                return Ok(());
+            }
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Claude Grid")
