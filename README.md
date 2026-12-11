@@ -1,22 +1,177 @@
-# Claude Grid
+<h1 align="center">Claude Grid</h1>
 
-Standalone Windows client (Rust + egui) that runs Claude Code sessions in a 2x2 grid per tab.
+<p align="center">
+  <b>Run a whole team of Claude Code sessions side by side in one fast, native Windows app.</b><br>
+  Split, drag and resize panes. Pop tabs out into their own windows. See at a glance which Claude is working and which one is waiting on you.
+</p>
 
-- Tabs sit in the title bar; each tab has a folder, a colour and four panes (p1 top-left, p2 top-right, p4 bottom-left, p3 bottom-right).
-- A pane stays idle until you click it (or press Enter on it); then it starts `claude` in that tab's folder.
-- **Shift+Alt+Z** toggles the focused pane to fill the grid. The pane header also has maximise/restore buttons.
-- **Esc** stops Claude; with Claude stopped it clears the message box, and on an empty box it rewinds the last prompt into it (also `/rewind`). **Ctrl+Tab / Ctrl+Shift+Tab** switch tabs.
-- Enter sends, Shift+Enter adds a newline. Paste (Ctrl+V) or drag-drop images to attach them; other dropped files insert their path.
-- Images from tool results, attached images and image paths Claude mentions show as thumbnails; click to enlarge.
-- `/rewind` picks any earlier prompt (Ctrl+Enter also restores the files Claude changed since); `/btw <question>` asks a side question without interrupting; `/tasks` (or click the ⧉ status) shows background tasks with live output and a stop button; `/mcp reconnect|enable|disable <server>`; Tab completes `/model`, `/color` and `/mcp` arguments.
-- Click a file path in a reply to view it in-app at that line; Ctrl+click a Read/Edit/Write row to view its file.
-- Tabs: double-click to rename, right-click for folder/colour/close, `+` adds a tab from a folder.
-- Closing a pane (x) or the app keeps the session id; "resume last session" continues it.
+<p align="center">
+  <img src="docs/hero.png" alt="Claude Grid with three panes in one tab" width="900">
+</p>
 
-Each pane runs `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`
-plus `claude_args` from the state file, with `CLAUDE_TAB` / `CLAUDE_INSTANCE` set like `claude-pane.cmd` does.
+---
 
-State: `%APPDATA%\claude-grid\state.json` (override with `CLAUDE_GRID_CONFIG`). Default `claude_args` is
-`["--dangerously-skip-permissions"]`.
+## Why
 
-Build: `cargo build --release` -> `target\release\claude-grid.exe`.
+Claude Code is at its best when you run several sessions at once: one refactoring, one writing tests, one answering questions about the codebase. Doing that in terminal tabs means constantly checking which one has finished and which one is stuck on a permission prompt.
+
+Claude Grid puts every session on screen at once and tells you which ones need you.
+
+- **Native and fast.** Rust and [egui](https://github.com/emilk/egui), GPU rendered, with DirectWrite text. No Electron, no web view.
+- **Not a terminal emulator.** Each pane talks to `claude` over its streaming JSON interface, so replies render as real Markdown, tables, diffs and images instead of escape codes.
+- **Your sessions, your account.** It drives the Claude Code CLI you already have installed. Nothing is proxied or stored anywhere else.
+
+## Features
+
+### Panes you can arrange however you like
+
+- Start with one pane and **split** as you go (`Shift+Alt+D`, or the split button). Up to 12 panes per tab.
+- **Drag a pane by its header** onto another pane to swap, or dock it left, right, above or below.
+- **Drag the gaps** to resize. Where a vertical and horizontal gap cross, drag the joint to resize in both directions at once. Double-click a gap to even it out.
+- **Layout presets** (single, columns, rows, main + side, 2×2, 3×2) from the layout menu.
+- Maximise any pane with `Shift+Alt+Z` or a double-click on its header.
+
+### Tabs and windows
+
+- Each tab is a project: a folder, a colour, its own panes and its own launch options.
+- **Drag a pane onto the tab strip** to move it to another tab, or onto empty strip space to give it a tab of its own. The running Claude moves with it.
+- **Drag a tab out of the strip** (or right-click → *Move to its own window*) to detach it into a separate window, ideal for a second monitor. Drag the window back onto the strip to dock it.
+- Panes can be dragged between windows. Window positions are remembered.
+
+### Always know who needs you
+
+- A **working** Claude has an orange line running round its pane border.
+- A Claude that **needs input** (a permission prompt or a question) pulses blue, and its tab is flagged.
+- A counter in the title bar shows how many panes are waiting. `Alt+A` jumps to the next one.
+- The taskbar icon flashes when something needs you while the app is in the background.
+
+### Themes that change everything, not just colours
+
+Sixteen themes. Each one sets its own palette, monospace font, tab style, corner radius and spacing.
+
+<p align="center">
+  <img src="docs/themes.png" alt="Six of the built-in themes" width="900">
+</p>
+
+| Theme | Inspired by | Font |
+|---|---|---|
+| Classic | The original Claude Grid look | Cascadia Mono |
+| Graphite, Midnight | Quiet neutral and blue-tinted darks | Cascadia Mono |
+| Studio Code | VS Code Dark Modern | Consolas |
+| Redmond Terminal | Windows Terminal | Cascadia Mono |
+| Fruit Company | macOS Terminal | DejaVu Sans Mono |
+| Jet Brainy | JetBrains IDEs | JetBrains Mono |
+| Atomic Dark | Atom One Dark | DejaVu Sans Mono |
+| Octo Dark | GitHub Dark | Consolas |
+| Sublime Kai | Monokai | Consolas |
+| Dracula, Nord, Solarized Dark, Gruvbox Dark, Tokyo Night, Catppuccin Mocha | Their namesake palettes | varies |
+
+### Launch options without editing JSON
+
+<p align="center">
+  <img src="docs/settings.png" alt="Settings window" width="900">
+</p>
+
+- **Skip permission prompts** (`--dangerously-skip-permissions`) as a switch. It is **off** by default.
+- Starting permission mode, model, and any extra `claude` arguments.
+- Set them app-wide in Settings, or override them per tab (right-click a tab → *Tab settings*).
+- Zoom (default 115%), how many panes a new tab opens with, and animations on or off.
+
+### Everything the original does
+
+- Markdown, tables, code and diffs rendered properly. Images from tool results and pasted or dropped images show as thumbnails; click to enlarge.
+- Click a file path in a reply to open it in the built-in viewer at that line.
+- `/rewind` to any earlier prompt, `/btw` for side questions, `/tasks` for background tasks, `/mcp` to manage servers, `/model`, `/color`.
+- Sessions are remembered. Reopen the app and pick up a conversation from each pane's *Recent* list.
+
+## Getting started
+
+**You need**
+
+- Windows 10 or 11
+- [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) installed and signed in (`claude` on your `PATH`)
+- [Rust](https://rustup.rs) (stable) to build
+
+**Build and run**
+
+```powershell
+git clone https://github.com/CheersLoveDani/claude-grid.git
+cd claude-grid
+cargo build --release
+.\target\release\claude-grid.exe
+```
+
+Click **+** to add a tab and pick a project folder. Press `Enter` in a pane to start a new Claude, or choose a recent conversation to resume it.
+
+## Keyboard shortcuts
+
+Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
+
+| Shortcut | Action |
+|---|---|
+| `Shift+Alt+D` ✎ | Split the focused pane |
+| `Ctrl+Shift+W` ✎ | Close the focused pane |
+| `Shift+Alt+Z` ✎ | Maximise / restore the focused pane |
+| `Alt+A` ✎ | Jump to the next pane that needs input |
+| `Alt+←` `→` `↑` `↓` ✎ | Move focus between panes |
+| `Ctrl+T` ✎ | New tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` ✎ | Next / previous tab |
+| `Ctrl+1` … `Ctrl+9` | Go to tab |
+| `Enter` / `Shift+Enter` | Send / new line |
+| `Esc` | Stop Claude; clear the box; rewind the last prompt |
+| `Shift+Tab` | Cycle permission mode |
+| `Ctrl+O` | Toggle verbose output |
+| `Alt+P` | Switch model |
+| `Ctrl` `+` / `−` / `0` | Zoom in / out / reset |
+
+## Configuration
+
+Everything is saved to `%APPDATA%\claude-grid\state.json` as you go. Set `CLAUDE_GRID_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
+
+Command-line flags:
+
+| Flag | Effect |
+|---|---|
+| `--prompt "<text>"` | Start a Claude in the first pane and send it this prompt |
+| `--resume-last` | Reopen the saved conversations in the active tab |
+| `--settings` | Open with the Settings window showing |
+| `--preview-working` | Draw the "working" border on every pane (for theme tinkering) |
+
+## How it works
+
+Each pane spawns:
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose
+       --include-partial-messages --permission-prompt-tool stdio
+```
+
+plus your launch options, in the tab's folder. Claude Grid reads the event stream, renders it, and answers permission requests from the UI. `CLAUDE_TAB` and `CLAUDE_INSTANCE` are set in each session's environment so hooks and status lines can tell panes apart.
+
+The source is small enough to read in an afternoon:
+
+| File | What lives there |
+|---|---|
+| `src/app.rs` | Tabs, panes, windows, drag and drop, settings |
+| `src/layout.rs` | The split layout model and its tests |
+| `src/theme.rs` | Theme definitions and drawing helpers |
+| `src/view.rs`, `src/feed.rs`, `src/footer.rs` | Transcript, activity feed and input box |
+| `src/session.rs` | Talking to the `claude` process |
+| `src/dwrite.rs`, `src/fonts.rs` | DirectWrite text rendering and per-theme fonts |
+
+## Status
+
+Windows only for now: text rendering and a few window behaviours use Win32 directly. The project is young and moves quickly, so expect rough edges and please [open an issue](https://github.com/CheersLoveDani/claude-grid/issues) when you hit one.
+
+## Contributing
+
+Issues and pull requests are welcome. Run `cargo test` before sending a PR, and include a screenshot for anything visual.
+
+## Credits
+
+- Claude Grid was created by [ZiggyGameDev](https://github.com/ZiggyGameDev/claude-grid). This fork adds flexible layouts, detachable windows, themes, attention highlighting, launch options and rebindable shortcuts.
+- Built on [egui](https://github.com/emilk/egui) and [egui_commonmark](https://github.com/lampsitter/egui_commonmark).
+- Bundles [Cascadia Mono](https://github.com/microsoft/cascadia-code) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), both under the SIL Open Font License.
+- Theme palettes follow the published colours of Dracula, Nord, Solarized, Gruvbox, Tokyo Night and Catppuccin.
+
+Claude Grid is an independent project. It is not affiliated with or endorsed by Anthropic, Microsoft, Apple, JetBrains, GitHub or any other company whose products inspired a theme.

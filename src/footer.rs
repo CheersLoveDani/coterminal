@@ -1,5 +1,5 @@
 use crate::session::{Img, PastSession, PermissionRequest, Session, Status, list_sessions};
-use crate::view::{self, ACCENT, BASH, DIM, RED};
+use crate::view::{self, accent, bash, dim, gray, red};
 use egui::{Color32, Frame, Key, Margin, Modifiers, RichText, Sense, Ui, vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::{Value, json};
@@ -276,16 +276,16 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
         }
     });
     Frame::new()
-        .fill(Color32::from_gray(0x18))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .fill(gray(0x18))
+        .stroke(egui::Stroke::new(1.0, crate::theme::cur().focus))
         .inner_margin(Margin::same(8))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Rewind to before a prompt").strong());
-            ui.label(RichText::new("↑↓ pick · enter rewinds the conversation · ctrl+enter also restores files · esc closes").small().color(DIM));
+            ui.label(RichText::new("↑↓ pick · enter rewinds the conversation · ctrl+enter also restores files · esc closes").small().color(dim()));
             if n == 0 {
-                ui.label(RichText::new("No prompts to rewind to").small().color(DIM));
+                ui.label(RichText::new("No prompts to rewind to").small().color(dim()));
             }
             egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                 for (k, p) in prompts.iter().enumerate() {
@@ -295,12 +295,12 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
                         sel = k;
                     }
                     if k == sel {
-                        ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                        ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                     }
                     if resp.clicked() {
                         chosen = Some((k, ui.input(|i| i.modifiers.ctrl)));
                     }
-                    let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xc8) };
+                    let color = if k == sel { Color32::WHITE } else { gray(0xc8) };
                     let galley = ui.painter().layout_no_wrap(format!("❯ {}", p.text), egui::FontId::monospace(13.0), color);
                     ui.painter().with_clip_rect(rect).galley(egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0), galley, color);
                 }
@@ -325,8 +325,8 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
     let mut toggle: Option<String> = None;
     let mut stop: Option<String> = None;
     Frame::new()
-        .fill(Color32::from_gray(0x18))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x8f, 0xb8, 0xff)))
+        .fill(gray(0x18))
+        .stroke(egui::Stroke::new(1.0, crate::theme::cur().info))
         .inner_margin(Margin::same(8))
         .corner_radius(4)
         .show(ui, |ui| {
@@ -340,7 +340,7 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                 });
             });
             if session.background.is_empty() {
-                ui.label(RichText::new("Nothing running in the background").small().color(DIM));
+                ui.label(RichText::new("Nothing running in the background").small().color(dim()));
             }
             for t in &session.background {
                 let secs = t.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
@@ -352,7 +352,7 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                     if ui.small_button("stop").clicked() {
                         stop = Some(t.id.clone());
                     }
-                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", t.desc, crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", t.desc, crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).truncate());
                 });
             }
             let Some(id) = inp.task_sel.clone() else { return };
@@ -367,7 +367,7 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                 start += 1;
             }
             egui::ScrollArea::vertical().id_salt(("task_out", &id)).max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(&output[start..]).monospace().small().color(Color32::from_gray(0xc8))).wrap());
+                ui.add(egui::Label::new(RichText::new(&output[start..]).monospace().small().color(gray(0xc8))).wrap());
             });
         });
     if close {
@@ -386,7 +386,7 @@ fn side_cards(ui: &mut Ui, session: &mut Session, md: &mut CommonMarkCache) {
     let mut remove = None;
     for (k, q) in session.side.iter().enumerate() {
         Frame::new()
-            .fill(Color32::from_gray(0x16))
+            .fill(gray(0x16))
             .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xaf, 0x87, 0xff)))
             .inner_margin(Margin::same(8))
             .corner_radius(4)
@@ -402,11 +402,11 @@ fn side_cards(ui: &mut Ui, session: &mut Session, md: &mut CommonMarkCache) {
                 });
                 match &q.answer {
                     None => {
-                        ui.label(RichText::new("thinking…").small().color(DIM));
+                        ui.label(RichText::new("thinking…").small().color(dim()));
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                     }
                     Some(a) if q.failed => {
-                        ui.label(RichText::new(a).small().color(crate::view::RED));
+                        ui.label(RichText::new(a).small().color(crate::view::red()));
                     }
                     Some(a) => {
                         ui.push_id(("side", k), |ui| {
@@ -559,11 +559,13 @@ fn body(
     }
 
     let bash_mode = inp.text.starts_with('!');
-    let border = if bash_mode { BASH } else if focused { Color32::from_gray(0x55) } else { Color32::from_gray(0x2a) };
+    let th = crate::theme::cur();
+    let border = if bash_mode { bash() } else if focused { if th.glow { crate::theme::mix(th.border, th.focus, 0.8) } else { gray(0x55) } } else if th.glow { th.border } else { gray(0x2a) };
     let hint = match (session.status, offer) {
         (Status::Exited, _) => "❯ Claude stopped: type a message or press Enter to start it again".to_string(),
         (Status::Busy, _) => "❯ queue a message…".to_string(),
         (_, Some(text)) => format!("❯ {text}  (tab to use)"),
+        _ if crate::theme::cur().glow => "Message Claude…   ? for shortcuts".to_string(),
         _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)".to_string(),
     };
     if cursor_to_end {
@@ -574,13 +576,13 @@ fn body(
         .hint_text(hint)
         .desired_rows(1)
         .desired_width(f32::INFINITY)
-        .text_color(if bash_mode { BASH } else { Color32::from_gray(0xe8) })
+        .text_color(if bash_mode { bash() } else { gray(0xe8) })
         .frame(
             Frame::new()
-                .fill(Color32::from_gray(0x14))
+                .fill(if th.glow { crate::theme::alpha(Color32::WHITE, 0.035) } else { gray(0x14) })
                 .stroke(egui::Stroke::new(1.0, border))
-                .inner_margin(Margin::same(7))
-                .corner_radius(4),
+                .inner_margin(Margin::same(if th.glow { 11 } else { 7 }))
+                .corner_radius(th.input_radius),
         )
         .font(egui::TextStyle::Monospace);
     egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(180.0).show(ui, |ui| {
@@ -711,11 +713,11 @@ fn replace_last_token(text: &mut String, completion: &str) {
 
 fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) -> Option<(usize, bool)> {
     let mut out = None;
-    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(4)).corner_radius(4).show(ui, |ui| {
+    Frame::new().fill(gray(0x18)).inner_margin(Margin::same(4)).corner_radius(4).show(ui, |ui| {
         ui.set_width(ui.available_width());
         for (k, s) in sugg.iter().enumerate() {
             let active = k == sel;
-            let color = if active { Color32::from_rgb(0xb1, 0xb9, 0xf9) } else { Color32::from_gray(0xb0) };
+            let color = if active { crate::theme::cur().key } else { gray(0xb0) };
             let line = match s {
                 Suggestion::Command { name, hint, description } => {
                     let hint = if hint.is_empty() { String::new() } else { format!(" {hint}") };
@@ -747,7 +749,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
         let top = ui.cursor().top();
         let left = ui.cursor().left();
         if session.loading_history {
-            ui.label(RichText::new("loading conversation…").small().color(DIM));
+            ui.label(RichText::new("loading conversation…").small().color(dim()));
         }
         match session.status {
             Status::Busy => {
@@ -794,27 +796,27 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
                     let k = h.finish() as usize % VERBS.len();
                     format!("{}…", VERBS[k])
                 };
-                ui.label(RichText::new(format!("{glyph} {verb}")).color(ACCENT));
+                ui.label(RichText::new(format!("{glyph} {verb}")).color(accent()));
                 let queued = session.queued_count();
                 if queued > 0 {
-                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(DIM));
+                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(dim()));
                     let s = if queued == 1 { "" } else { "s" };
-                    ui.label(RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(ACCENT));
+                    ui.label(RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(accent()));
                 } else {
-                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
+                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(dim()));
                 }
             }
             Status::Starting => {
-                ui.label(RichText::new("starting…").small().color(DIM));
+                ui.label(RichText::new("starting…").small().color(dim()));
             }
             Status::Exited => {
-                ui.label(RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(RED));
+                ui.label(RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(red()));
             }
             Status::Idle => {}
         }
         if session.status != Status::Busy {
             if let Some((_, hook)) = session.hooks.last() {
-                ui.label(RichText::new(format!("running {hook} hook…")).small().color(DIM));
+                ui.label(RichText::new(format!("running {hook} hook…")).small().color(dim()));
             }
         }
         if !session.background.is_empty() {
@@ -822,7 +824,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
             let secs = first.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
             let r = ui
-                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", first.desc, crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).sense(Sense::click()))
+                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", first.desc, crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).sense(Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| t.desc.as_str()).collect::<Vec<_>>().join("\n")));
             if r.clicked() {
@@ -832,20 +834,20 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
         }
         if let Some((label, color)) = mode {
             ui.label(RichText::new(label).small().color(color));
-            ui.label(RichText::new("(shift+tab to cycle)").small().color(DIM));
+            ui.label(RichText::new("(shift+tab to cycle)").small().color(dim()));
         }
         if inp.verbose {
-            ui.label(RichText::new("verbose (ctrl+o)").small().color(DIM));
+            ui.label(RichText::new("verbose (ctrl+o)").small().color(dim()));
         }
         let used = ui.min_rect().right().max(left);
         let path = session.cwd.display().to_string();
-        let galley = ui.painter().layout_no_wrap(path.clone(), egui::FontId::monospace(11.0), DIM);
+        let galley = ui.painter().layout_no_wrap(path.clone(), egui::FontId::monospace(11.0), dim());
         let w = galley.size().x;
         if right - w < used + 12.0 {
             return;
         }
         let path_rect = egui::Rect::from_min_size(egui::pos2(right - w, top + 2.0), vec2(w, 14.0));
-        ui.painter().galley(path_rect.min, galley, DIM);
+        ui.painter().galley(path_rect.min, galley, dim());
         ui.interact(path_rect, ui.scope_id().with("cwd"), Sense::hover()).on_hover_text(&path);
     });
 }
@@ -872,12 +874,12 @@ fn help_panel(ui: &mut Ui) {
         ("/resume", "pick a past conversation"),
         ("Ctrl+V / drop", "attach image"),
     ];
-    Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
+    Frame::new().fill(gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::Grid::new("help").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
             for (k, v) in rows {
-                ui.label(RichText::new(k).monospace().small().color(Color32::from_rgb(0xb1, 0xb9, 0xf9)));
-                ui.label(RichText::new(v).small().color(DIM));
+                ui.label(RichText::new(k).monospace().small().color(crate::theme::cur().key));
+                ui.label(RichText::new(v).small().color(dim()));
                 ui.end_row();
             }
         });
@@ -914,16 +916,16 @@ fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
         }
     });
     Frame::new()
-        .fill(Color32::from_gray(0x18))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .fill(gray(0x18))
+        .stroke(egui::Stroke::new(1.0, crate::theme::cur().focus))
         .inner_margin(Margin::same(8))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(format!("Select model · current: {}", session.current_model_display())).strong());
-            ui.label(RichText::new("↑↓ or number to pick · enter to confirm · esc to close").small().color(DIM));
+            ui.label(RichText::new("↑↓ or number to pick · enter to confirm · esc to close").small().color(dim()));
             if session.models.is_empty() {
-                ui.label(RichText::new("Model list not loaded yet").small().color(DIM));
+                ui.label(RichText::new("Model list not loaded yet").small().color(dim()));
             }
             for (k, m) in session.models.iter().enumerate() {
                 let is_current = Some(&m.value) == current.as_ref();
@@ -934,17 +936,17 @@ fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                     sel = k;
                 }
                 if k == sel {
-                    ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                    ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                 }
                 let check = if is_current { "✔" } else { " " };
-                let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xc8) };
+                let color = if k == sel { Color32::WHITE } else { gray(0xc8) };
                 let text = format!("{} {}. {}", check, k + 1, m.display);
                 let galley = ui.painter().layout_no_wrap(text, egui::FontId::monospace(13.5), color);
                 let desc_x = rect.left() + 6.0 + galley.size().x + 14.0;
                 ui.painter().galley(egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0), galley, color);
-                let desc = ui.painter().layout_no_wrap(m.description.clone(), egui::FontId::proportional(12.0), DIM);
+                let desc = ui.painter().layout_no_wrap(m.description.clone(), egui::FontId::proportional(12.0), dim());
                 let clip = egui::Rect::from_min_max(egui::pos2(desc_x, rect.top()), rect.max);
-                ui.painter().with_clip_rect(clip).galley(egui::pos2(desc_x, rect.center().y - desc.size().y / 2.0), desc, DIM);
+                ui.painter().with_clip_rect(clip).galley(egui::pos2(desc_x, rect.center().y - desc.size().y / 2.0), desc, dim());
                 if resp.clicked_by(egui::PointerButton::Primary) {
                     chosen = Some(k);
                 }
@@ -992,9 +994,9 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
     let guard = slot.lock().unwrap();
     let Some(all) = guard.as_ref() else {
         drop(guard);
-        Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(8)).corner_radius(4).show(ui, |ui| {
+        Frame::new().fill(gray(0x18)).inner_margin(Margin::same(8)).corner_radius(4).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Loading past conversations…").small().color(DIM));
+            ui.label(RichText::new("Loading past conversations…").small().color(dim()));
         });
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             inp.resume_list = None;
@@ -1036,17 +1038,17 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
         }
     });
     Frame::new()
-        .fill(Color32::from_gray(0x18))
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .fill(gray(0x18))
+        .stroke(egui::Stroke::new(1.0, crate::theme::cur().focus))
         .inner_margin(Margin::same(8))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Resume a conversation").strong());
             let filter = if inp.resume_filter.is_empty() { "type to search".to_string() } else { format!("search: {}", inp.resume_filter) };
-            ui.label(RichText::new(format!("{filter} · ↑↓ · enter to resume · esc to close")).small().color(DIM));
+            ui.label(RichText::new(format!("{filter} · ↑↓ · enter to resume · esc to close")).small().color(dim()));
             if n == 0 {
-                ui.label(RichText::new("No matching conversations in this folder").small().color(DIM));
+                ui.label(RichText::new("No matching conversations in this folder").small().color(dim()));
             }
             for (k, s) in shown.iter().enumerate() {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
@@ -1055,16 +1057,16 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
                     sel = k;
                 }
                 if k == sel {
-                    ui.painter().rect_filled(rect, 3, Color32::from_rgb(0x26, 0x3a, 0x5c));
+                    ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                 }
                 let is_current = Some(s.id.as_str()) == current;
                 let head = if s.title.is_empty() { s.prompt.clone() } else { s.title.clone() };
                 let head = format!("{}{}", if is_current { "● " } else { "" }, head);
-                let color = if k == sel { Color32::WHITE } else { Color32::from_gray(0xd0) };
+                let color = if k == sel { Color32::WHITE } else { gray(0xd0) };
                 let p = ui.painter().with_clip_rect(rect);
                 p.text(rect.left_top() + vec2(6.0, 2.0), egui::Align2::LEFT_TOP, head, egui::FontId::proportional(13.5), color);
                 let sub = format!("{} · {} KB · {}", ago(s.modified), s.size / 1024, s.prompt.chars().take(140).collect::<String>());
-                p.text(rect.left_top() + vec2(6.0, 18.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.5), DIM);
+                p.text(rect.left_top() + vec2(6.0, 18.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.5), dim());
                 if resp.clicked_by(egui::PointerButton::Primary) {
                     chosen = Some(s.id.clone());
                 }
@@ -1083,25 +1085,25 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
 
 fn card_frame(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x3b, 0x78, 0xff)))
+        .stroke(egui::Stroke::new(1.0, crate::theme::cur().focus))
         .inner_margin(Margin::same(8))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).strong().color(Color32::from_rgb(0xb1, 0xb9, 0xf9)));
+            ui.label(RichText::new(title).strong().color(crate::theme::cur().key));
             add(ui);
         });
 }
 
 fn option_row(ui: &mut Ui, n: usize, selected: bool, label: &str, desc: &str) -> bool {
     let arrow = if selected { "❯" } else { " " };
-    let color = if selected { Color32::from_rgb(0xb1, 0xb9, 0xf9) } else { Color32::from_gray(0xcc) };
+    let color = if selected { crate::theme::cur().key } else { gray(0xcc) };
     let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {n}. {label}")).monospace().color(color)).sense(Sense::click()));
     if r.hovered() && mouse_moved(ui) && !selected {
         ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("card_hover"), n - 1));
     }
     if !desc.is_empty() {
-        ui.label(RichText::new(format!("     {desc}")).small().color(DIM));
+        ui.label(RichText::new(format!("     {desc}")).small().color(dim()));
     }
     r.clicked()
 }
@@ -1180,7 +1182,7 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
             "Bash" | "PowerShell" => {
                 CommonMarkViewer::new().show(ui, md, &format!("```\n{}\n```", input.get("command").and_then(Value::as_str).unwrap_or_default()));
                 if let Some(d) = input.get("description").and_then(Value::as_str) {
-                    ui.label(RichText::new(d).small().color(DIM));
+                    ui.label(RichText::new(d).small().color(dim()));
                 }
             }
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
@@ -1352,7 +1354,7 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
             text_box(ui, &mut inp.q_other[qi], "your answer", text_id);
         }
         let hint = if multi { "space/click to toggle · enter to continue · esc to cancel" } else { "enter to select · esc to cancel" };
-        ui.label(RichText::new(hint).small().color(DIM));
+        ui.label(RichText::new(hint).small().color(dim()));
     });
     if let Some(h) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::NULL.with("card_hover"))) {
         inp.card_sel = h;

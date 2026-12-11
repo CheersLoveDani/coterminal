@@ -1,10 +1,11 @@
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::epaint::text::{FontPriority, GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph};
 use egui::{Color32, ColorImage, FontFamily};
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{BOOL, Interface, w};
+use windows::core::{BOOL, HSTRING, Interface, w};
 
 const GAMMA_RATIOS: [[f32; 4]; 13] = [
     [0.0000, 0.0000, 0.0000, 0.0000],
@@ -22,11 +23,49 @@ const GAMMA_RATIOS: [[f32; 4]; 13] = [
     [0.2031, -1.3864, 1.9851, -0.3501],
 ];
 
+struct Face {
+    face: IDWriteFontFace,
+    units_per_em: f32,
+}
+
+impl Face {
+    unsafe fn new(face: IDWriteFontFace) -> Self {
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        unsafe { face.GetMetrics(&mut metrics) };
+        Self { face, units_per_em: metrics.designUnitsPerEm as f32 }
+    }
+}
+
+/// The current theme's own face, when it is not the default.
+enum Custom {
+    None,
+    Faces(Face, Face),
+    /// The theme's files would not load here; egui draws the text itself.
+    Off,
+}
+
+static ENGINE: OnceLock<Arc<Mutex<Engine>>> = OnceLock::new();
+
+/// Switch to a face loaded from font files (regular, bold), or back to the default with `None`.
+pub fn set_faces(files: Option<(&Path, &Path)>) {
+    let Some(engine) = ENGINE.get() else { return };
+    let Ok(mut engine) = engine.lock() else { return };
+    engine.custom = match files {
+        None => Custom::None,
+        Some((regular, bold)) => unsafe {
+            match (engine.load(regular), engine.load(bold)) {
+                (Ok(r), Ok(b)) => Custom::Faces(r, b),
+                _ => Custom::Off,
+            }
+        },
+    };
+}
+
 struct Engine {
     factory: IDWriteFactory2,
-    regular: IDWriteFontFace,
-    bold: IDWriteFontFace,
-    units_per_em: f32,
+    regular: Face,
+    bold: Face,
+    custom: Custom,
     gamma: f32,
     contrast: f32,
 }
@@ -37,6 +76,7 @@ pub fn rasterizer() -> Option<GlyphRasterizer> {
     let engine = unsafe { Engine::new() }.ok()?;
     egui_wgpu::set_text_gamma(gamma_ratios(engine.gamma), engine.contrast);
     let engine = Arc::new(Mutex::new(engine));
+    let _ = ENGINE.set(engine.clone());
     let rasterizer = GlyphRasterizer::new("claude_grid::dwrite", move |req: &GlyphRasterizerRequest<'_>| {
         let engine = engine.lock().ok()?;
         unsafe { engine.rasterize(req) }
@@ -69,25 +109,37 @@ impl Engine {
             let face = |weight| -> windows::core::Result<IDWriteFontFace> {
                 family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?.CreateFontFace()
             };
-            let regular = face(DWRITE_FONT_WEIGHT_NORMAL)?;
-            let bold = face(DWRITE_FONT_WEIGHT_BOLD)?;
-            let mut metrics = DWRITE_FONT_METRICS::default();
-            regular.GetMetrics(&mut metrics);
+            let regular = Face::new(face(DWRITE_FONT_WEIGHT_NORMAL)?);
+            let bold = Face::new(face(DWRITE_FONT_WEIGHT_BOLD)?);
 
             let params = factory.CreateRenderingParams()?;
             let gamma = params.GetGamma();
             let contrast = params.cast::<IDWriteRenderingParams1>().map(|p| p.GetGrayscaleEnhancedContrast()).unwrap_or(1.0);
 
-            Ok(Self { factory, regular, bold, units_per_em: metrics.designUnitsPerEm as f32, gamma, contrast })
+            Ok(Self { factory, regular, bold, custom: Custom::None, gamma, contrast })
+        }
+    }
+
+    unsafe fn load(&self, path: &Path) -> windows::core::Result<Face> {
+        unsafe {
+            let file = self.factory.CreateFontFileReference(&HSTRING::from(path.as_os_str()), None)?;
+            let face = self.factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_NONE)?;
+            Ok(Face::new(face))
         }
     }
 
     unsafe fn rasterize(&self, req: &GlyphRasterizerRequest<'_>) -> Option<RasterizedGlyph> {
-        let face = match req.family {
-            FontFamily::Monospace | FontFamily::Proportional => &self.regular,
-            FontFamily::Name(name) if &**name == "bold" => &self.bold,
+        let (regular, bold) = match &self.custom {
+            Custom::None => (&self.regular, &self.bold),
+            Custom::Faces(r, b) => (r, b),
+            Custom::Off => return None,
+        };
+        let chosen = match req.family {
+            FontFamily::Monospace | FontFamily::Proportional => regular,
+            FontFamily::Name(name) if &**name == "bold" => bold,
             _ => return None,
         };
+        let face = &chosen.face;
         let mut chars = req.cluster.chars();
         let ch = chars.next()?;
         if chars.next().is_some() || ch.is_whitespace() || ch.is_control() {
@@ -102,7 +154,7 @@ impl Engine {
             }
             let mut gm = DWRITE_GLYPH_METRICS::default();
             face.GetDesignGlyphMetrics(&glyph, 1, &mut gm, false).ok()?;
-            let advance_px = gm.advanceWidth as f32 * req.font_size_px / self.units_per_em;
+            let advance_px = gm.advanceWidth as f32 * req.font_size_px / chosen.units_per_em;
 
             let zero_advance = 0.0f32;
             let offset = DWRITE_GLYPH_OFFSET::default();

@@ -4,12 +4,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::Value;
 use std::path::Path;
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xD9, 0x77, 0x57);
-pub const DIM: Color32 = Color32::from_gray(0x8a);
-pub const GREEN: Color32 = Color32::from_rgb(0x4e, 0xba, 0x65);
-pub const BASH: Color32 = Color32::from_rgb(0xfd, 0x5d, 0xb1);
-pub const RED: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
-const USER_BG: Color32 = Color32::from_gray(0x2a);
+pub use crate::theme::{accent, bash, dim, gray, green, red};
 const THUMB: Vec2 = Vec2::new(432.0, 312.0);
 
 pub enum ImageRef {
@@ -211,11 +206,11 @@ fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCac
     let running = session.status == Status::Busy && members.iter().any(|e| matches!(e, Entry::Tool { result: None, .. }));
     let failed = members.iter().any(|e| matches!(e, Entry::Tool { result: Some(r), .. } if r.is_error));
     let color = if running {
-        ACCENT
+        accent()
     } else if failed {
-        RED
+        red()
     } else {
-        GREEN
+        green()
     };
     let arrow = if open { "▾" } else { "▸" };
     let cli_summary = members.iter().rev().find_map(|e| match e {
@@ -236,7 +231,7 @@ fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCac
         }
     }
     bullet_row(ui, color, |ui| {
-        let r = ui.add(egui::Label::new(RichText::new(label).monospace().color(Color32::from_gray(0xcc))).truncate().sense(Sense::click()));
+        let r = ui.add(egui::Label::new(RichText::new(label).monospace().color(gray(0xcc))).truncate().sense(Sense::click()));
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show each call (ctrl+o shows everything)").clicked() {
             ui.data_mut(|d| d.insert_temp(open_id, !open));
         }
@@ -323,7 +318,7 @@ pub fn transcript(
                 egui::Align2::RIGHT_TOP,
                 "queued · esc sends it now",
                 egui::FontId::monospace(11.0),
-                ACCENT,
+                accent(),
             );
         }
         if matches!(members[0], Entry::User { .. }) && rect.top() < viewport_top {
@@ -338,7 +333,7 @@ pub fn transcript(
         }
         let fade = 1.0 - j.at.elapsed().as_secs_f32() / JUMP_FLASH_SECS;
         if fade > 0.0 {
-            ui.painter().rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.0, ACCENT.gamma_multiply(fade)), egui::StrokeKind::Outside);
+            ui.painter().rect_stroke(rect.expand(3.0), 4, egui::Stroke::new(2.0, accent().gamma_multiply(fade)), egui::StrokeKind::Outside);
             ui.ctx().request_repaint();
         }
     }
@@ -366,12 +361,12 @@ pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: us
     };
     let rect = egui::Rect::from_min_size(area.min, egui::vec2(area.width() - 10.0, 24.0));
     let resp = ui.interact(rect, ui.scope_id().with("sticky_prompt"), Sense::click());
-    let fill = if resp.hovered() { Color32::from_gray(0x33) } else { USER_BG };
+    let fill = if resp.hovered() { gray(0x33) } else { gray(0x2a) };
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, fill);
-    let galley = painter.layout_no_wrap(label, egui::FontId::monospace(13.0), Color32::from_gray(0xe8));
+    let galley = painter.layout_no_wrap(label, egui::FontId::monospace(13.0), gray(0xe8));
     let text_rect = rect.shrink2(egui::vec2(8.0, 0.0));
-    painter.with_clip_rect(text_rect).galley(egui::pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, Color32::from_gray(0xe8));
+    painter.with_clip_rect(text_rect).galley(egui::pos2(text_rect.left(), rect.center().y - galley.size().y / 2.0), galley, gray(0xe8));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to this prompt").clicked()
 }
 
@@ -380,7 +375,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
     match entry {
         Entry::User { text, images } => {
             Frame::new()
-                .fill(USER_BG)
+                .fill(gray(0x2a))
                 .inner_margin(Margin::symmetric(8, 6))
                 .corner_radius(CornerRadius::same(4))
                 .show(ui, |ui| {
@@ -391,7 +386,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
                         }
                         if !text.is_empty() {
                             let adj = cell_adjust(ui);
-                            ui.add(egui::Label::new(RichText::new(text).color(Color32::from_gray(0xe8)).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
+                            ui.add(egui::Label::new(RichText::new(text).color(gray(0xe8)).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
                         }
                     });
                 });
@@ -416,11 +411,11 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
             });
         }
         Entry::Thinking(t) => {
-            egui::CollapsingHeader::new(RichText::new("✻ Thinking").italics().color(DIM))
+            egui::CollapsingHeader::new(RichText::new("✻ Thinking").italics().color(dim()))
                 .open(if verbose { Some(true) } else { None })
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(t).italics().color(DIM));
+                    ui.label(RichText::new(t).italics().color(dim()));
                 });
         }
         Entry::Tool { id, name, input, result, children } => {
@@ -434,22 +429,22 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
                     let open = verbose || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
                     let arrow = if output.is_empty() { "" } else if open { " ▾" } else { " ▸" };
                     let first = command.lines().next().unwrap_or_default();
-                    let r = ui.add(egui::Label::new(RichText::new(format!("! {first}{arrow}")).monospace().color(BASH)).truncate().sense(Sense::click()));
+                    let r = ui.add(egui::Label::new(RichText::new(format!("! {first}{arrow}")).monospace().color(bash())).truncate().sense(Sense::click()));
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         ui.data_mut(|d| d.insert_temp(open_id, !open));
                     }
                     if open && !output.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(clip(output, 20_000)).monospace().small().color(DIM)).wrap());
+                        ui.add(egui::Label::new(RichText::new(clip(output, 20_000)).monospace().small().color(dim())).wrap());
                     }
                 },
                 |_, _| {},
             );
         }
         Entry::Info(t) => {
-            ui.label(RichText::new(t).italics().color(DIM).small());
+            ui.label(RichText::new(t).italics().color(dim()).small());
         }
         Entry::Error(t) => {
-            ui.label(RichText::new(t).color(RED).monospace().small());
+            ui.label(RichText::new(t).color(red()).monospace().small());
         }
         Entry::Done { duration_ms, cost, turns } => {
             let secs = *duration_ms as f64 / 1000.0;
@@ -458,7 +453,7 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
             } else {
                 format!("{secs:.1}s")
             };
-            ui.label(RichText::new(format!("✻ Done in {time} · {turns} turns · ${cost:.3}")).color(DIM).small());
+            ui.label(RichText::new(format!("✻ Done in {time} · {turns} turns · ${cost:.3}")).color(dim()).small());
         }
     }
 }
@@ -472,7 +467,7 @@ fn bullet_row(ui: &mut Ui, color: Color32, add: impl FnOnce(&mut Ui)) {
 fn glyph_row(ui: &mut Ui, glyph: &str, add: impl FnOnce(&mut Ui)) {
     let glyph = glyph.to_string();
     gutter_row(ui, add, move |p, top| {
-        p.text(top + egui::vec2(2.0, 1.0), egui::Align2::LEFT_TOP, glyph, egui::FontId::monospace(13.0), DIM);
+        p.text(top + egui::vec2(2.0, 1.0), egui::Align2::LEFT_TOP, glyph, egui::FontId::monospace(13.0), dim());
     });
 }
 
@@ -531,9 +526,9 @@ fn tool_ui(
     let started = session.tool_started.get(id).filter(|_| result.is_none() && session.status == Status::Busy);
     let waiting = started.is_some() && session.pending.iter().any(|p| p.tool_use_id.as_deref() == Some(id));
     let color = match result {
-        None => ACCENT,
-        Some(r) if r.is_error => RED,
-        Some(_) => GREEN,
+        None => accent(),
+        Some(r) if r.is_error => red(),
+        Some(_) => green(),
     };
     let open_id = ui.make_persistent_id(("tool", id));
     let open = verbose || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
@@ -547,7 +542,7 @@ fn tool_ui(
     let adj = cell_adjust(ui);
     let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { extra_letter_spacing: adj, ..egui::TextFormat::simple(font, color) };
     header.append(name, 0.0, fmt(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
-    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, fmt(egui::FontId::monospace(size), Color32::from_gray(0xcc)));
+    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, fmt(egui::FontId::monospace(size), gray(0xcc)));
     let small = egui::FontId::monospace(size * 0.85);
     let mut extras: Vec<String> = Vec::new();
     if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
@@ -569,14 +564,14 @@ fn tool_ui(
         if let Some((tool, secs)) = session.subagent_progress.get(id) {
             line.push_str(&format!(" · now {tool} {}", fmt_secs(*secs)));
         }
-        header.append(&line, 0.0, egui::TextFormat::simple(small, ACCENT));
+        header.append(&line, 0.0, egui::TextFormat::simple(small, accent()));
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     } else if let Some(d) = session.tool_took.get(id).filter(|d| d.as_secs_f32() >= 1.0) {
         let mut line = format!("  {}", fmt_secs(d.as_secs()));
         if !children.is_empty() {
             line.push_str(&format!(" · {} tool uses", children.len()));
         }
-        header.append(&line, 0.0, egui::TextFormat::simple(small, DIM));
+        header.append(&line, 0.0, egui::TextFormat::simple(small, dim()));
     }
     bullet_row(ui, color, |ui| {
         let file = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str);
@@ -604,13 +599,13 @@ fn tool_ui(
                 let shown = if verbose { children.len() } else { 3.min(children.len()) };
                 let skipped = children.len() - shown;
                 if skipped > 0 {
-                    ui.label(RichText::new(format!("+{skipped} more tool uses")).small().color(DIM));
+                    ui.label(RichText::new(format!("+{skipped} more tool uses")).small().color(dim()));
                 }
                 for c in &children[children.len() - shown..] {
-                    ui.add(egui::Label::new(RichText::new(format!("{}({})", c.name, tool_summary(&c.name, &c.input))).monospace().small().color(DIM)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{}({})", c.name, tool_summary(&c.name, &c.input))).monospace().small().color(dim())).truncate());
                 }
                 if result.is_none() {
-                    ui.label(RichText::new(format!("{} tool uses…", children.len())).small().color(ACCENT));
+                    ui.label(RichText::new(format!("{} tool uses…", children.len())).small().color(accent()));
                 }
             });
         }
@@ -624,7 +619,7 @@ fn tool_ui(
         let full = verbose || shell;
         let lines: Vec<&str> = r.text.lines().collect();
         let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
-        let color = if r.is_error { RED } else { DIM };
+        let color = if r.is_error { red() } else { dim() };
         glyph_row(ui, "⎿", |ui| {
             let body = if full { clip(&r.text, 60_000) } else { clip(&preview, 600) };
             ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
@@ -632,7 +627,7 @@ fn tool_ui(
                 ctrl_link(ui, &url, &url);
             }
             if !full && (lines.len() > 4 || r.text.len() > 600) {
-                egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(DIM))
+                egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(dim()))
                     .id_salt((id, "full"))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
@@ -652,8 +647,8 @@ fn todo_ui(ui: &mut Ui, input: &Value, color: Color32) {
             for t in todos {
                 let content = t.get("content").and_then(Value::as_str).unwrap_or_default();
                 let (mark, rich) = match t.get("status").and_then(Value::as_str) {
-                    Some("completed") => ("☒", RichText::new(content).strikethrough().color(DIM)),
-                    Some("in_progress") => ("☐", RichText::new(content).strong().color(Color32::from_rgb(0x8f, 0xb8, 0xff))),
+                    Some("completed") => ("☒", RichText::new(content).strikethrough().color(dim())),
+                    Some("in_progress") => ("☐", RichText::new(content).strong().color(crate::theme::cur().info)),
                     _ => ("☐", RichText::new(content)),
                 };
                 ui.horizontal_wrapped(|ui| {
@@ -806,8 +801,8 @@ fn tool_input_ui(ui: &mut Ui, name: &str, input: &Value, md: &mut CommonMarkCach
     match name {
         "Bash" | "PowerShell" => code(ui, s("command"), md),
         "Edit" => {
-            diff_block(ui, s("old_string"), RED, "-");
-            diff_block(ui, s("new_string"), GREEN, "+");
+            diff_block(ui, s("old_string"), red(), "-");
+            diff_block(ui, s("new_string"), green(), "+");
         }
         "Write" => code(ui, s("content"), md),
         _ => code(ui, &serde_json::to_string_pretty(input).unwrap_or_default(), md),
@@ -874,7 +869,7 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
             *lightbox = Some(ImageRef::Bytes(img.clone()));
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        ui.label(RichText::new(name).small().color(DIM));
+        ui.label(RichText::new(name).small().color(dim()));
     });
 }
 
@@ -955,7 +950,7 @@ pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
                 if ui.small_button("Show in folder").clicked() {
                     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", v.path.display())).spawn();
                 }
-                ui.add(egui::Label::new(RichText::new(v.path.display().to_string()).small().color(DIM)).truncate());
+                ui.add(egui::Label::new(RichText::new(v.path.display().to_string()).small().color(dim())).truncate());
             });
             let font = egui::FontId::monospace(13.0);
             let row_h = ui.fonts_mut(|f| f.row_height(&font));
@@ -972,11 +967,11 @@ pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
                 for k in rows {
                     let target = v.line == Some(k + 1);
                     let mut job = egui::text::LayoutJob::default();
-                    job.append(&format!("{:>gutter$}  ", k + 1), 0.0, egui::TextFormat::simple(font.clone(), Color32::from_gray(0x5a)));
-                    let color = if target { Color32::WHITE } else { Color32::from_gray(0xd0) };
+                    job.append(&format!("{:>gutter$}  ", k + 1), 0.0, egui::TextFormat::simple(font.clone(), gray(0x5a)));
+                    let color = if target { Color32::WHITE } else { gray(0xd0) };
                     let mut format = egui::TextFormat::simple(font.clone(), color);
                     if target {
-                        format.background = Color32::from_rgb(0x26, 0x4f, 0x78);
+                        format.background = crate::theme::cur().selection;
                     }
                     job.append(&v.lines[k], 0.0, format);
                     job.wrap.max_width = f32::INFINITY;
@@ -1155,7 +1150,7 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
         line_height: Some(19.0),
         ..egui::TextFormat::simple(egui::FontId::new(size, family), color)
     };
-    let line_color = Color32::from_gray(0x6a);
+    let line_color = gray(0x6a);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.append(&border('┌', '┬', '┐'), 0.0, fmt(egui::FontFamily::Monospace, line_color));
@@ -1168,7 +1163,7 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
                 let text = wrapped[ci].get(li).cloned().unwrap_or_default();
                 let pad = w.saturating_sub(text.chars().count());
                 let family = if ri == 0 { egui::FontFamily::Name("bold".into()) } else { egui::FontFamily::Monospace };
-                let color = if ri == 0 { Color32::WHITE } else { Color32::from_gray(0xcc) };
+                let color = if ri == 0 { Color32::WHITE } else { gray(0xcc) };
                 job.append(&format!(" {text}{} ", " ".repeat(pad)), 0.0, fmt(family, color));
                 job.append("│", 0.0, fmt(egui::FontFamily::Monospace, line_color));
             }

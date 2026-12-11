@@ -1,5 +1,5 @@
 use crate::session::{Entry, Img, Session};
-use crate::view::{self, ACCENT, DIM};
+use crate::view::{self, accent, dim, gray};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Ui, Vec2};
 
 const ARTIFACT: Color32 = Color32::from_rgb(0x6c, 0xb6, 0xff);
@@ -90,11 +90,11 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                 FeedItem::Prompt { entry, text, images } => {
                     let resp = row(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            ui.add(egui::Label::new(RichText::new("❯").color(ACCENT)).selectable(false));
+                            ui.add(egui::Label::new(RichText::new("❯").color(accent())).selectable(false));
                             ui.vertical(|ui| {
                                 if !text.is_empty() {
                                     let shown: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
-                                    ui.add(egui::Label::new(RichText::new(shown).color(Color32::from_gray(0xe0))).wrap().selectable(false));
+                                    ui.add(egui::Label::new(RichText::new(shown).color(gray(0xe0))).wrap().selectable(false));
                                 }
                                 if !images.is_empty() {
                                     ui.horizontal_wrapped(|ui| {
@@ -114,7 +114,7 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                     let resp = row(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(THUMB).corner_radius(4));
-                            ui.add(egui::Label::new(RichText::new(label).small().color(DIM)).truncate().selectable(false));
+                            ui.add(egui::Label::new(RichText::new(label).small().color(dim())).truncate().selectable(false));
                         });
                     });
                     if resp.clicked() {
@@ -146,7 +146,7 @@ fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> egui::Response {
     // Sensed on last frame's rect before the contents, so links inside the row still win their clicks.
     let last = ui.data(|d| d.get_temp::<egui::Rect>(id)).unwrap_or(egui::Rect::NOTHING);
     let resp = ui.interact(last, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if resp.hovered() { Color32::from_gray(0x2c) } else { Color32::TRANSPARENT };
+    let fill = if resp.hovered() { gray(0x2c) } else { Color32::TRANSPARENT };
     let inner = Frame::new().fill(fill).inner_margin(Margin::symmetric(6, 4)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);

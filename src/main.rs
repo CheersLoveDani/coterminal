@@ -3,11 +3,16 @@
 mod app;
 mod dwrite;
 mod feed;
+mod fonts;
 mod footer;
+mod icons;
+mod keys;
+mod layout;
+mod os;
 mod session;
+mod theme;
 mod view;
-
-use std::sync::Arc;
+mod widgets;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -26,62 +31,13 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(app::App::new()))
+            Ok(Box::new(app::App::new(&cc.egui_ctx)))
         }),
     )
 }
 
 fn setup_style(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let font_dir = std::path::Path::new(&windir).join("Fonts");
-    let mut load = |name: &str, file: &str| -> bool {
-        match std::fs::read(font_dir.join(file)) {
-            Ok(bytes) => {
-                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes).tweak(light_hinting())));
-                true
-            }
-            Err(_) => false,
-        }
-    };
-    let ui_font = load("ui", "segoeui.ttf");
-    let mono = load("mono", "CascadiaMono.ttf") || load("mono", "consola.ttf");
-    let sym = load("sym", "seguisym.ttf");
-    let emoji = load("emoji", "seguiemj.ttf");
-
-    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-    if ui_font {
-        prop.insert(0, "ui".into());
-    }
-    if mono {
-        prop.insert(0, "mono".into());
-    }
-    if sym {
-        prop.push("sym".into());
-    }
-    if emoji {
-        prop.push("emoji".into());
-    }
-    let monos = fonts.families.entry(egui::FontFamily::Monospace).or_default();
-    if mono {
-        monos.insert(0, "mono".into());
-    }
-    if sym {
-        monos.push("sym".into());
-    }
-    if emoji {
-        monos.push("emoji".into());
-    }
-    fonts.font_data.insert("bold".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Bold.ttf")).tweak(light_hinting())));
-    let mut bold = vec!["bold".to_string()];
-    if sym {
-        bold.push("sym".into());
-    }
-    if emoji {
-        bold.push("emoji".into());
-    }
-    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
-    ctx.set_fonts(fonts);
+    fonts::install(ctx, fonts::Font::Cascadia);
     let native = std::env::var_os("CLAUDE_GRID_EGUI_TEXT").is_none();
     let rasterizer = if native { dwrite::rasterizer() } else { None };
 
@@ -114,16 +70,4 @@ fn setup_style(ctx: &egui::Context) {
         style.spacing.scroll.floating = true;
         style.scroll_animation = egui::style::ScrollAnimation::none();
     });
-}
-
-fn light_hinting() -> egui::FontTweak {
-    egui::FontTweak {
-        hinting: Some(true),
-        hinting_target: egui::epaint::text::HintingTarget::Smooth(egui::epaint::text::SmoothHinting {
-            light: true,
-            symmetric_rendering: true,
-            preserve_linear_metrics: true,
-        }),
-        ..Default::default()
-    }
 }
