@@ -102,7 +102,7 @@ cargo build --release --workspace
 .\target\release\coterminal.exe
 ```
 
-Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project`. Press `Enter` in a pane to start a new Claude, or choose a recent conversation to resume it.
+Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project`. New tabs and panes start Claude straight away. Turn that off in Settings if you would rather pick a recent conversation to resume first.
 
 ## Keyboard shortcuts
 

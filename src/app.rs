@@ -207,6 +207,9 @@ struct Config {
     /// How many panes a new tab opens with.
     #[serde(default = "one")]
     default_panes: usize,
+    /// Start Claude in a new pane straight away instead of waiting for Enter.
+    #[serde(default = "yes")]
+    auto_start: bool,
 }
 
 fn one() -> usize {
@@ -225,7 +228,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1 }
+        Self { tabs: Vec::new(), active: 0, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true }
     }
 }
 
@@ -478,6 +481,9 @@ pub struct App {
     ambient: bool,
     zoom: f32,
     default_panes: usize,
+    auto_start: bool,
+    /// A tab that was just created and whose panes should start Claude.
+    start_tab: Option<u64>,
     keys: std::collections::HashMap<String, String>,
     binds: Vec<Chord>,
     /// The action whose shortcut is waiting for a key press in Settings.
@@ -549,6 +555,8 @@ impl App {
             ambient: cfg.ambient,
             zoom,
             default_panes: cfg.default_panes.clamp(1, layout::MAX_PANES),
+            auto_start: cfg.auto_start,
+            start_tab: None,
             binds: keys::resolve(&cfg.keys),
             keys: cfg.keys,
             capturing: None,
@@ -625,6 +633,7 @@ impl App {
             zoom: self.zoom,
             keys: self.keys.clone(),
             default_panes: self.default_panes,
+            auto_start: self.auto_start,
         };
         self.dirty = false;
         let Ok(json) = serde_json::to_string_pretty(&cfg) else { return };
@@ -1443,6 +1452,11 @@ impl App {
                         }
                         ui.label(RichText::new(if self.default_panes == 1 { "pane" } else { "panes" }).color(dim()));
                     });
+                    widgets::row(ui, "New panes", |ui| {
+                        if widgets::toggle(ui, &mut self.auto_start, "Start Claude straight away") {
+                            self.dirty = true;
+                        }
+                    });
                     widgets::row(ui, "Motion", |ui| {
                         widgets::toggle(ui, &mut self.animations, "Animate panes, focus and hover");
                     });
@@ -1881,6 +1895,7 @@ impl App {
             }
             None => {
                 let cfg = new_tab_config(&dir, self.tabs.len(), self.default_panes);
+                self.start_tab = Some(cfg.id);
                 self.tabs.push(Tab::new(cfg));
                 self.active = self.tabs.len() - 1;
                 self.dirty = true;
@@ -1894,6 +1909,7 @@ impl App {
     fn add_tab(&mut self) {
         let Some(dir) = rfd::FileDialog::new().set_title("Folder for the new tab").pick_folder() else { return };
         let cfg = new_tab_config(&dir, self.tabs.len(), self.default_panes);
+        self.start_tab = Some(cfg.id);
         self.tabs.push(Tab::new(cfg));
         self.active = self.tabs.len() - 1;
         self.focus_input = true;
@@ -2209,9 +2225,13 @@ impl App {
             }
             PaneAction::Split => {
                 let wide = self.pane_rects.iter().find(|(p, _)| *p == i).is_none_or(|(_, r)| r.width() >= r.height() * 1.15);
-                tab.split_pane(i, wide);
+                let added = tab.split_pane(i, wide);
+                let new = tab.focused;
                 self.focus_input = true;
                 self.dirty = true;
+                if added && self.auto_start {
+                    self.apply(new, PaneAction::Start { resume: false }, ctx);
+                }
             }
             PaneAction::Remove => {
                 tab.remove_pane(i);
@@ -3029,6 +3049,15 @@ impl eframe::App for App {
             self.open_folder(dir, &ctx);
         }
         self.fix_active();
+        // A tab made since the last frame: start Claude in each of its panes.
+        if let Some(id) = self.start_tab.take() {
+            if self.auto_start && self.tabs.get(self.active).is_some_and(|t| t.cfg.id == id) {
+                for i in 0..self.tabs[self.active].panes.len() {
+                    self.apply(i, PaneAction::Start { resume: false }, &ctx);
+                }
+                self.tabs[self.active].focused = 0;
+            }
+        }
         self.main_active = self.active;
         if self.drag.is_none() {
             self.cross = None;
