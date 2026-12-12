@@ -1497,7 +1497,7 @@ impl App {
                         }
                     });
                     widgets::row(ui, "", |ui| {
-                        ui.label(RichText::new("On Windows 11 it is under \"Show more options\". Opening a folder adds a tab to this window.").small().color(dim()));
+                        ui.label(RichText::new("Opening a folder adds a tab to this window. Without Developer Mode it sits under \"Show more options\".").small().color(dim()));
                     });
 
                     widgets::section(ui, "Shortcuts", "Click a shortcut, then press the new keys. Escape cancels.");

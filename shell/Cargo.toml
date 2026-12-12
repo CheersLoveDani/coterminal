@@ -1,0 +1,13 @@
+[package]
+name = "coterminal-shell"
+version = "0.1.0"
+edition = "2024"
+description = "Explorer context-menu handler that opens a folder in Coterminal"
+
+[lib]
+name = "coterminal_shell"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-core = "0.61"

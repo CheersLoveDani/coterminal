@@ -37,7 +37,7 @@ Coterminal puts every session on screen at once and tells you which ones need yo
 - **Drag a pane onto the tab strip** to move it to another tab, or onto empty strip space to give it a tab of its own. The running Claude moves with it.
 - **Drag a tab out of the strip** (or right-click → *Move to its own window*) to detach it into a separate window, ideal for a second monitor. Drag the window back onto the strip to dock it.
 - Panes can be dragged between windows. Window positions are remembered.
-- **Open in Coterminal** from Explorer's right-click menu (switch it on in Settings). If the app is already running, the folder opens as a new tab in that window.
+- **Open in Coterminal** from Explorer's right-click menu, in the Windows 11 menu alongside Terminal (switch it on in Settings; needs Developer Mode, otherwise it appears under *Show more options*). If the app is already running, the folder opens as a new tab in that window.
 
 ### Always know who needs you
 
@@ -98,7 +98,7 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 ```powershell
 git clone https://github.com/CheersLoveDani/coterminal.git
 cd coterminal
-cargo build --release
+cargo build --release --workspace
 .\target\release\coterminal.exe
 ```
 
@@ -159,6 +159,7 @@ The source is small enough to read in an afternoon:
 | `src/theme.rs` | Theme definitions and drawing helpers |
 | `src/view.rs`, `src/feed.rs`, `src/footer.rs` | Transcript, activity feed and input box |
 | `src/session.rs` | Talking to the `claude` process |
+| `shell/`, `package/` | Explorer context-menu handler and the package manifest that registers it |
 | `src/dwrite.rs`, `src/fonts.rs` | DirectWrite text rendering and per-theme fonts |
 
 ## Status

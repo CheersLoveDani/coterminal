@@ -19,6 +19,10 @@ serde_json = "1.0.157"
 uuid = { version = "1.29.3", features = ["v4"] }
 windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
+[workspace]
+members = ["shell"]
+exclude = ["vendor"]
+
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 egui-wgpu = { path = "vendor/egui-wgpu" }

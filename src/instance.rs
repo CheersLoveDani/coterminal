@@ -80,12 +80,62 @@ fn reg(args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub fn menu_registered() -> bool {
-    reg(&["query", MENU_KEYS[0].0])
+/// Where the identity package for the Windows 11 menu is unpacked.
+fn package_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("coterminal").join("package"))
 }
 
-/// Add or remove the Explorer entry for the current user. Returns whether it worked.
-pub fn set_menu(on: bool) -> bool {
+fn powershell(script: &str) -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+/// Register the entry in the Windows 11 menu. That menu only lists apps with a package identity,
+/// so this registers a small package that points back at the folder the app runs from. It needs
+/// `coterminal_shell.dll` beside the exe, and Developer Mode, since the package is unsigned.
+fn install_package() -> bool {
+    let (Ok(exe), Some(dir)) = (std::env::current_exe(), package_dir()) else { return false };
+    let Some(bin) = exe.parent() else { return false };
+    if !bin.join("coterminal_shell.dll").exists() {
+        return false;
+    }
+    let files: [(&str, &[u8]); 4] = [
+        ("AppxManifest.xml", include_bytes!("../package/AppxManifest.xml")),
+        ("Assets/logo44.png", include_bytes!("../package/Assets/logo44.png")),
+        ("Assets/logo150.png", include_bytes!("../package/Assets/logo150.png")),
+        ("Assets/store.png", include_bytes!("../package/Assets/store.png")),
+    ];
+    if std::fs::create_dir_all(dir.join("Assets")).is_err() || files.iter().any(|(name, bytes)| std::fs::write(dir.join(name), bytes).is_err()) {
+        return false;
+    }
+    let _ = std::fs::write(bin.join("coterminal.ico"), include_bytes!("../package/coterminal.ico"));
+    let script = format!("Add-AppxPackage -Register {} -ExternalLocation {} -ErrorAction Stop", quoted(&dir.join("AppxManifest.xml")), quoted(bin));
+    let ok = powershell(&script);
+    if !ok {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    ok
+}
+
+fn package_installed() -> bool {
+    package_dir().is_some_and(|dir| dir.join("AppxManifest.xml").exists())
+}
+
+pub fn menu_registered() -> bool {
+    package_installed() || reg(&["query", MENU_KEYS[0].0])
+}
+
+fn set_classic_menu(on: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = exe.display().to_string();
     MENU_KEYS.iter().all(|(key, arg)| {
@@ -97,4 +147,25 @@ pub fn set_menu(on: bool) -> bool {
             reg(&["delete", key, "/f"]) || !reg(&["query", key])
         }
     })
+}
+
+/// Add or remove the Explorer entry for the current user. Returns whether it worked.
+/// Prefers the Windows 11 menu and falls back to the classic one ("Show more options").
+pub fn set_menu(on: bool) -> bool {
+    if on {
+        if install_package() {
+            set_classic_menu(false);
+            return true;
+        }
+        return set_classic_menu(true);
+    }
+    if package_installed() {
+        if !powershell("Get-AppxPackage -Name Coterminal | Remove-AppxPackage -ErrorAction Stop") {
+            return false;
+        }
+        if let Some(dir) = package_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    set_classic_menu(false)
 }
