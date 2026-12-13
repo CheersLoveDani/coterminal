@@ -12,13 +12,21 @@ mod layout;
 mod os;
 mod session;
 mod theme;
+mod update;
 mod view;
 mod widgets;
 
 fn main() -> eframe::Result {
     // Opened on a folder while already running: hand the folder to that window and leave.
     let config = app::config_path();
-    if !instance::claim(&config) {
+    let mut claimed = instance::claim(&config);
+    // Restarted into a new build: the old window still holds the lock until it has closed.
+    let waited = std::time::Instant::now();
+    while !claimed && update::restarted() && waited.elapsed().as_secs() < 15 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        claimed = instance::claim(&config);
+    }
+    if !claimed {
         if let Some(folder) = instance::folder_arg() {
             if instance::send(&config, &folder) {
                 return Ok(());

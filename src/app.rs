@@ -210,6 +210,9 @@ struct Config {
     /// Start Claude in a new pane straight away instead of waiting for Enter.
     #[serde(default = "yes")]
     auto_start: bool,
+    /// Download new releases in the background and offer a restart.
+    #[serde(default = "yes")]
+    auto_update: bool,
 }
 
 fn one() -> usize {
@@ -228,7 +231,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true }
+        Self { tabs: Vec::new(), active: 0, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true, auto_update: true }
     }
 }
 
@@ -482,6 +485,13 @@ pub struct App {
     zoom: f32,
     default_panes: usize,
     auto_start: bool,
+    auto_update: bool,
+    updater: crate::update::Updater,
+    /// Panes (tab id, pane index) to reopen after restarting into a new build.
+    reopen: Vec<(u64, usize)>,
+    /// Restart was clicked while Claudes were working; a second click within a few seconds goes ahead.
+    restart_armed: Option<std::time::Instant>,
+    restart_now: bool,
     /// A tab that was just created and whose panes should start Claude.
     start_tab: Option<u64>,
     keys: std::collections::HashMap<String, String>,
@@ -556,6 +566,11 @@ impl App {
             zoom,
             default_panes: cfg.default_panes.clamp(1, layout::MAX_PANES),
             auto_start: cfg.auto_start,
+            auto_update: cfg.auto_update,
+            updater: crate::update::Updater::start(ctx, cfg.auto_update),
+            reopen: crate::update::take_panes(&config_path()),
+            restart_armed: None,
+            restart_now: false,
             start_tab: None,
             binds: keys::resolve(&cfg.keys),
             keys: cfg.keys,
@@ -601,6 +616,25 @@ impl App {
         self.save_state(false);
     }
 
+    /// Close this window and open the build that is on disk now, with the same panes running.
+    fn restart(&mut self, ctx: &egui::Context) {
+        let mut running = Vec::new();
+        for tab in &self.tabs {
+            for (i, pane) in tab.panes.iter().enumerate() {
+                if pane.session.as_ref().is_some_and(|s| s.status != Status::Exited) {
+                    running.push((tab.cfg.id, i));
+                }
+            }
+        }
+        self.save_state(true);
+        crate::update::remember_panes(&config_path(), &running);
+        if self.updater.relaunch() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+        } else {
+            crate::update::remember_panes(&config_path(), &[]);
+        }
+    }
+
     fn save_state(&mut self, wait: bool) {
         let tabs = self
             .tabs
@@ -634,6 +668,7 @@ impl App {
             keys: self.keys.clone(),
             default_panes: self.default_panes,
             auto_start: self.auto_start,
+            auto_update: self.auto_update,
         };
         self.dirty = false;
         let Ok(json) = serde_json::to_string_pretty(&cfg) else { return };
@@ -1137,6 +1172,28 @@ impl App {
                     jump_attention = true;
                 }
             }
+            if let Some(ready) = self.updater.ready() {
+                let working = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| p.session.as_ref().is_some_and(|s| s.status == Status::Busy)).count();
+                let armed = self.restart_armed.is_some_and(|t| t.elapsed().as_secs() < 5);
+                let th = theme::cur();
+                let what = ready.version.map_or("New build".to_string(), |v| format!("v{v}"));
+                let (text, color) = if armed {
+                    (format!("Interrupt {working} working and restart?"), th.attention)
+                } else {
+                    (format!("{what} ready · restart"), th.info)
+                };
+                let tip = "Restart into the new version. Every pane reopens on its conversation; a Claude that is mid-turn is interrupted.";
+                if ui.add(egui::Button::new(RichText::new(text).font(theme::ui_bold(12.5)).color(color)).frame(false)).on_hover_text(tip).clicked() {
+                    if working == 0 || armed {
+                        self.restart_now = true;
+                    } else {
+                        self.restart_armed = Some(std::time::Instant::now());
+                    }
+                }
+                if armed {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            }
             let ctrl_w = 46.0 * 3.0;
             let rest = ui.available_rect_before_wrap();
             let bar = ui.max_rect();
@@ -1501,6 +1558,21 @@ impl App {
                     });
                     widgets::row(ui, "In the background", |ui| {
                         widgets::toggle(ui, &mut self.flash_taskbar, "Flash the taskbar");
+                    });
+
+                    widgets::section(ui, "Updates", "");
+                    widgets::row(ui, "Version", |ui| {
+                        let kind = if self.updater.dev { " (development build)" } else { "" };
+                        ui.label(RichText::new(format!("{}{kind}", crate::update::VERSION)).color(dim()));
+                    });
+                    widgets::row(ui, "New releases", |ui| {
+                        if self.updater.dev {
+                            ui.disable();
+                        }
+                        if widgets::toggle(ui, &mut self.auto_update, "Download in the background, then offer a restart") {
+                            self.updater.set_auto(self.auto_update);
+                            self.dirty = true;
+                        }
                     });
 
                     widgets::section(ui, "Windows", "");
@@ -2682,6 +2754,7 @@ impl App {
             });
         self.transcript_rects.push(transcript.inner_rect);
         let at_bottom = transcript.state.clamped_offset().y + transcript.inner_rect.height() >= transcript.content_size.y - 4.0;
+        pane.heights.at_bottom = at_bottom;
         if let Some(entry) = transcript.inner.filter(|_| !at_bottom) {
             if view::sticky_prompt(&mut ui, transcript.inner_rect, session, entry) {
                 pane.jump = Some(view::Jump { entry, at: std::time::Instant::now(), scrolled: false });
@@ -3057,6 +3130,20 @@ impl eframe::App for App {
                 }
                 self.tabs[self.active].focused = 0;
             }
+        }
+        if !self.reopen.is_empty() {
+            let (was, panes) = (self.active, std::mem::take(&mut self.reopen));
+            for (tab_id, pane) in panes {
+                let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == tab_id) else { continue };
+                let focused = self.tabs[ti].focused;
+                self.active = ti;
+                self.apply(pane, PaneAction::Start { resume: true }, &ctx);
+                self.tabs[ti].focused = focused;
+            }
+            self.active = was;
+        }
+        if std::mem::take(&mut self.restart_now) {
+            self.restart(&ctx);
         }
         self.main_active = self.active;
         if self.drag.is_none() {

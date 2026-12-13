@@ -104,6 +104,16 @@ cargo build --release --workspace
 
 Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project`. New tabs and panes start Claude straight away. Turn that off in Settings if you would rather pick a recent conversation to resume first.
 
+**Updates**
+
+Release builds check [GitHub Releases](https://github.com/CheersLoveDani/coterminal/releases) every few hours, download a newer version in the background (verified against the SHA-256 GitHub lists for it) and show *ready · restart* in the title bar. Nothing restarts on its own. Restarting reopens every pane on its conversation. Turn it off under Settings → Updates.
+
+Builds run from a cargo `target` folder never update themselves. Instead they notice when you rebuild: `cargo build` while the app is open, then click *New build ready · restart*.
+
+**Cutting a release**
+
+Bump `version` in `Cargo.toml`, commit, then `git tag v0.2.0 && git push origin v0.2.0`. The workflow builds it, publishes `coterminal.exe` and `coterminal_shell.dll`, and posts to Discord if the repo has a `DISCORD_WEBHOOK_URL` secret.
+
 ## Keyboard shortcuts
 
 Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
