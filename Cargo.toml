@@ -19,7 +19,7 @@ serde_json = "1.0.157"
 sha2 = "0.10"
 ureq = "3"
 uuid = { version = "1.29.3", features = ["v4"] }
-windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [workspace]
 members = ["shell"]
