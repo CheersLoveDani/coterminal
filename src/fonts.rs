@@ -15,13 +15,66 @@ pub enum Font {
 
 static INSTALLED: Mutex<Option<Font>> = Mutex::new(None);
 
-fn system(file: &str) -> Option<PathBuf> {
+/// Folders the system keeps fonts in.
+#[cfg(not(target_os = "macos"))]
+fn font_dirs() -> Vec<PathBuf> {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let mut places = vec![PathBuf::from(windir).join("Fonts")];
     if let Some(local) = dirs::data_local_dir() {
         places.push(local.join("Microsoft").join("Windows").join("Fonts"));
     }
-    places.into_iter().map(|d| d.join(file)).find(|p| p.is_file())
+    places
+}
+
+#[cfg(target_os = "macos")]
+fn font_dirs() -> Vec<PathBuf> {
+    let mut places = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/System/Library/Fonts/Supplemental"), PathBuf::from("/Library/Fonts")];
+    if let Some(home) = dirs::home_dir() {
+        places.push(home.join("Library/Fonts"));
+    }
+    places
+}
+
+/// The file that stands in for a Windows font file on this system.
+#[cfg(not(target_os = "macos"))]
+fn platform_file(file: &str) -> &str {
+    file
+}
+
+/// The file that stands in for a Windows font file on this system: Menlo for Consolas,
+/// San Francisco for Segoe UI.
+#[cfg(target_os = "macos")]
+fn platform_file(file: &str) -> &str {
+    match file {
+        "consola.ttf" | "consolab.ttf" => "Menlo.ttc",
+        "segoeui.ttf" | "seguisb.ttf" => "SFNS.ttf",
+        "seguisym.ttf" => "Apple Symbols.ttf",
+        other => other,
+    }
+}
+
+/// Which face of `path` holds the font asked for as `file`. Collections keep regular first and
+/// bold second; `file` is bold when its name says so.
+fn face_index(file: &str, path: &std::path::Path) -> u32 {
+    let collection = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttc"));
+    let bold = file.eq_ignore_ascii_case("consolab.ttf") || file.to_ascii_lowercase().contains("bold");
+    u32::from(collection && bold)
+}
+
+/// A system face loaded for use, picking the right face out of a collection.
+fn face(file: &str, path: &std::path::Path, bytes: Vec<u8>) -> egui::FontData {
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = face_index(file, path);
+    // San Francisco is one variable file; the semibold is a point on its weight axis.
+    if cfg!(target_os = "macos") && file == "seguisb.ttf" {
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 600.0)]);
+    }
+    data
+}
+
+fn system(file: &str) -> Option<PathBuf> {
+    let file = platform_file(file);
+    font_dirs().into_iter().map(|d| d.join(file)).find(|p| p.is_file())
 }
 
 /// DirectWrite wants a file, so bundled faces are unpacked once into the cache folder.
@@ -49,17 +102,30 @@ fn files(font: Font) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn put(fonts: &mut egui::FontDefinitions, name: &str, data: egui::FontData) {
-    fonts.font_data.insert(name.into(), Arc::new(data.tweak(light_hinting())));
+    let coords = data.tweak.coords.clone();
+    fonts.font_data.insert(name.into(), Arc::new(data.tweak(egui::FontTweak { coords, ..light_hinting() })));
 }
 
 fn put_system(fonts: &mut egui::FontDefinitions, name: &str, file: &str) -> bool {
-    match system(file).and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes) => {
-            put(fonts, name, egui::FontData::from_owned(bytes));
+    match system(file).and_then(|p| Some((std::fs::read(&p).ok()?, p))) {
+        Some((bytes, path)) => {
+            put(fonts, name, face(file, &path, bytes));
             true
         }
         None => false,
     }
+}
+
+/// Windows ships Cascadia Mono; elsewhere the regular face comes with the app.
+#[cfg(windows)]
+fn bundled_regular(_fonts: &mut egui::FontDefinitions) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn bundled_regular(fonts: &mut egui::FontDefinitions) -> bool {
+    put(fonts, "mono", egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Regular.ttf")));
+    true
 }
 
 pub fn install(ctx: &egui::Context, font: Font) {
@@ -77,15 +143,19 @@ pub fn install(ctx: &egui::Context, font: Font) {
     let semibold = put_system(&mut fonts, "uisb", "seguisb.ttf");
     let mono = match custom {
         Some((regular, bold, regular_path, bold_path)) => {
-            put(&mut fonts, "mono", egui::FontData::from_owned(regular));
-            put(&mut fonts, "bold", egui::FontData::from_owned(bold));
+            put(&mut fonts, "mono", face("regular", &regular_path, regular));
+            put(&mut fonts, "bold", face("bold", &bold_path, bold));
+            #[cfg(windows)]
             crate::dwrite::set_faces(Some((&regular_path, &bold_path)));
+            #[cfg(not(windows))]
+            let _ = (&regular_path, &bold_path);
             true
         }
         None => {
             put(&mut fonts, "bold", egui::FontData::from_static(include_bytes!("../assets/CascadiaMono-Bold.ttf")));
+            #[cfg(windows)]
             crate::dwrite::set_faces(None);
-            put_system(&mut fonts, "mono", "CascadiaMono.ttf") || put_system(&mut fonts, "mono", "consola.ttf")
+            put_system(&mut fonts, "mono", "CascadiaMono.ttf") || bundled_regular(&mut fonts) || put_system(&mut fonts, "mono", "consola.ttf")
         }
     };
 
@@ -143,5 +213,46 @@ fn light_hinting() -> egui::FontTweak {
             preserve_linear_metrics: true,
         }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_dirs_macos_cover_supplemental() {
+        let dirs = font_dirs();
+        for want in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"] {
+            assert!(dirs.contains(&PathBuf::from(want)), "{want} missing from {dirs:?}");
+        }
+        assert!(dirs.contains(&dirs::home_dir().unwrap().join("Library/Fonts")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_name_maps_windows_faces() {
+        assert_eq!(platform_file("consola.ttf"), "Menlo.ttc");
+        assert_eq!(platform_file("consolab.ttf"), "Menlo.ttc");
+        assert_eq!(platform_file("segoeui.ttf"), "SFNS.ttf");
+        assert_eq!(platform_file("seguisb.ttf"), "SFNS.ttf");
+        assert_eq!(platform_file("seguisym.ttf"), "Apple Symbols.ttf");
+        assert_eq!(platform_file("DejaVuSansMono.ttf"), "DejaVuSansMono.ttf");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_finds_the_faces_themes_ask_for() {
+        for file in ["consola.ttf", "consolab.ttf", "segoeui.ttf", "seguisym.ttf"] {
+            assert!(system(file).is_some(), "{file} not found");
+        }
+    }
+
+    #[test]
+    fn collection_bold_is_the_second_face() {
+        assert_eq!(face_index("consolab.ttf", std::path::Path::new("/System/Library/Fonts/Menlo.ttc")), 1);
+        assert_eq!(face_index("consola.ttf", std::path::Path::new("/System/Library/Fonts/Menlo.ttc")), 0);
+        assert_eq!(face_index("consolab.ttf", std::path::Path::new("C:\\Windows\\Fonts\\consolab.ttf")), 0);
     }
 }

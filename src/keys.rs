@@ -29,9 +29,9 @@ impl Chord {
         let mut key = None;
         for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
             match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => chord.ctrl = true,
+                "ctrl" | "control" | "cmd" | "command" => chord.ctrl = true,
                 "shift" => chord.shift = true,
-                "alt" => chord.alt = true,
+                "alt" | "option" | "opt" => chord.alt = true,
                 _ => key = Some(Key::from_name(part)?),
             }
         }
@@ -40,14 +40,28 @@ impl Chord {
     }
 }
 
-impl std::fmt::Display for Chord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (on, name) in [(self.ctrl, "Ctrl"), (self.shift, "Shift"), (self.alt, "Alt")] {
+impl Chord {
+    fn text(&self, main: &str) -> String {
+        let mut text = String::new();
+        for (on, name) in [(self.ctrl, main), (self.shift, "Shift"), (self.alt, "Alt")] {
             if on {
-                write!(f, "{name}+")?;
+                text.push_str(name);
+                text.push('+');
             }
         }
-        write!(f, "{}", self.key.name())
+        text + self.key.name()
+    }
+
+    /// The form kept in the state file: the same on every platform.
+    pub fn stored(&self) -> String {
+        self.text("Ctrl")
+    }
+}
+
+/// The shortcut as the user presses it here: Cmd and Option on a Mac.
+impl std::fmt::Display for Chord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::os::label(&self.stored()))
     }
 }
 
@@ -114,6 +128,32 @@ mod tests {
         assert_eq!(Chord::parse("ctrl + shift + w"), Some(Chord::new(true, true, false, Key::W)));
         assert_eq!(Chord::parse("Ctrl+"), None);
         assert_eq!(Chord::parse("Ctrl+NotAKey"), None);
+    }
+
+    #[test]
+    fn labels_use_the_platform_modifier() {
+        let chord = Chord::parse("Ctrl+Shift+D").unwrap();
+        assert_eq!(chord.to_string(), if cfg!(target_os = "macos") { "Cmd+Shift+D" } else { "Ctrl+Shift+D" });
+    }
+
+    #[test]
+    fn tab_switching_is_always_labelled_ctrl() {
+        assert_eq!(Chord::parse("Ctrl+Tab").unwrap().to_string(), "Ctrl+Tab");
+        assert_eq!(Chord::parse("Ctrl+Shift+Tab").unwrap().to_string(), "Ctrl+Shift+Tab");
+    }
+
+    #[test]
+    fn saved_chords_are_the_same_on_every_platform() {
+        assert_eq!(Chord::parse("Cmd+Shift+W").unwrap().stored(), "Ctrl+Shift+W");
+        for (_, _, chord) in ACTIONS {
+            assert_eq!(Chord::parse(&chord.stored()), Some(chord));
+        }
+    }
+
+    #[test]
+    fn cmd_is_read_as_the_main_modifier() {
+        assert_eq!(Chord::parse("cmd+t"), Chord::parse("Ctrl+T"));
+        assert_eq!(Chord::parse("Command+T"), Chord::parse("Ctrl+T"));
     }
 
     #[test]

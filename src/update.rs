@@ -4,6 +4,8 @@
 //! aside (`coterminal.old-<pid>.exe`) and the new one takes its place; a watcher notices that the
 //! file on disk is no longer the one that is running and the UI offers a restart. A local
 //! `cargo build` and a downloaded release both arrive that way.
+#[cfg(windows)]
+mod imp {
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -245,3 +247,49 @@ pub fn take_panes(config: &Path) -> Vec<(u64, usize)> {
     let _ = std::fs::remove_file(&path);
     if restarted() { panes } else { Vec::new() }
 }
+}
+
+/// Other systems: nothing to restart into and nothing to fetch yet.
+#[cfg(not(windows))]
+mod imp {
+    use std::path::Path;
+
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    #[derive(Clone)]
+    pub struct Ready {
+        pub version: Option<String>,
+    }
+
+    pub struct Updater {
+        pub dev: bool,
+    }
+
+    impl Updater {
+        pub fn start(_ctx: &egui::Context, _auto: bool) -> Self {
+            Self { dev: false }
+        }
+
+        pub fn ready(&self) -> Option<Ready> {
+            None
+        }
+
+        pub fn set_auto(&self, _on: bool) {}
+
+        pub fn relaunch(&self) -> bool {
+            false
+        }
+    }
+
+    pub fn restarted() -> bool {
+        false
+    }
+
+    pub fn remember_panes(_config: &Path, _panes: &[(u64, usize)]) {}
+
+    pub fn take_panes(_config: &Path) -> Vec<(u64, usize)> {
+        Vec::new()
+    }
+}
+
+pub use imp::*;

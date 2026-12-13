@@ -32,14 +32,22 @@ jobs:
         run: cargo build --release --workspace --locked
 
       # The app updates itself from these two files, by these exact names.
+      # The macOS build is published from a Mac and may have made the release already.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            target/release/coterminal.exe \
-            target/release/coterminal_shell.dll \
-            --title "Coterminal $GITHUB_REF_NAME" --generate-notes --verify-tag
+          version=${GITHUB_REF_NAME#v}
+          files="target/release/coterminal.exe target/release/coterminal_shell.dll"
+          if [ -f "packaging/notes/$version.md" ]; then
+            notes="--notes-file packaging/notes/$version.md"
+          else
+            notes="--generate-notes"
+          fi
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" $files --title "Coterminal $version" $notes --verify-tag && exit 0
+          fi
+          gh release upload "$GITHUB_REF_NAME" $files --clobber
 
       - name: Announce on Discord
         env:

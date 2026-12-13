@@ -299,6 +299,12 @@ impl Session {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
+        // Its own process group, so the tools it starts can be stopped along with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -309,7 +315,6 @@ impl Session {
             }
         };
 
-        #[cfg(windows)]
         close_with_app(&child);
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -362,6 +367,8 @@ impl Session {
         if self.status != Status::Exited {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(code)) = child.try_wait() {
+                    #[cfg(unix)]
+                    forget_group(child.id() as i32);
                     self.status = Status::Exited;
                     self.busy_since = None;
                     self.entries.push(Entry::Info(format!("Claude exited ({code})")));
@@ -901,8 +908,14 @@ impl Session {
         let ctx = self.ctx.clone();
         let cwd = self.cwd.clone();
         std::thread::spawn(move || {
+            #[cfg(windows)]
             let mut cmd = Command::new("pwsh");
+            #[cfg(windows)]
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]).current_dir(&cwd);
+            #[cfg(unix)]
+            let mut cmd = Command::new(std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into()));
+            #[cfg(unix)]
+            cmd.args(["-lc", &command]).current_dir(&cwd).stdin(Stdio::null());
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1058,6 +1071,8 @@ impl Session {
     pub fn kill(&mut self) {
         self.stdin = None;
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            stop_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1221,10 +1236,7 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                 let mut starts: Vec<usize> = Vec::new();
                 let bytes = head.as_bytes();
                 for i in 0..bytes.len() {
-                    let drive = i + 2 < bytes.len()
-                        && bytes[i].is_ascii_alphabetic()
-                        && bytes[i + 1] == b':'
-                        && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
+                    let drive = crate::paths::is_absolute_at(bytes, i);
                     let after_sep = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'`' | b'"' | b'\'' | b'(' | b'<' | b'[');
                     if drive || after_sep {
                         starts.push(i);
@@ -1236,7 +1248,7 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                     if candidate.is_empty() {
                         continue;
                     }
-                    let path = PathBuf::from(candidate);
+                    let path = if cfg!(unix) { crate::paths::expand_home(candidate) } else { PathBuf::from(candidate) };
                     let path = if path.is_absolute() { path } else { cwd.join(path) };
                     if path.is_file() {
                         if !out.contains(&path) {
@@ -1349,6 +1361,64 @@ fn close_with_app(child: &Child) {
     }
 }
 
+/// Process groups of the running `claude` children.
+#[cfg(unix)]
+static GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Remember the child so it is stopped when the app goes away.
+#[cfg(unix)]
+fn close_with_app(child: &Child) {
+    remember_group(child.id() as i32);
+}
+
+#[cfg(unix)]
+fn remember_group(pid: i32) {
+    if let Ok(mut groups) = GROUPS.lock() {
+        groups.push(pid);
+    }
+}
+
+/// Take a child off the list, once it has gone or is about to be stopped. Its id can be given
+/// to an unrelated process afterwards, so it must never be signalled again. Returns whether it
+/// was listed.
+#[cfg(unix)]
+fn forget_group(pid: i32) -> bool {
+    GROUPS.lock().map(|mut g| g.iter().position(|p| *p == pid).map(|i| g.swap_remove(i)).is_some()).unwrap_or(false)
+}
+
+/// Stop one child and everything it started.
+#[cfg(unix)]
+fn stop_group(pid: u32) {
+    let pid = pid as i32;
+    if forget_group(pid) {
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+    }
+}
+
+/// Stop every child that is still running. Never waits for the lock, so it can be called from
+/// a signal handler; if the list is in use at that moment the children are left to notice
+/// their closed input instead.
+#[cfg(unix)]
+pub fn kill_children() {
+    if let Ok(mut groups) = GROUPS.try_lock() {
+        for pid in groups.drain(..) {
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
+    }
+}
+
+/// Stop the children when the app is told to quit from outside (Ctrl+C in a terminal, logout).
+#[cfg(unix)]
+pub fn stop_children_on_signal() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        kill_children();
+        unsafe { libc::_exit(0) };
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+}
+
 /// Read an earlier conversation and build its entries here, off the UI thread: decoding its
 /// images and looking up the files it mentions can take a while for a long one.
 fn spawn_history_reader(id: String, cwd: PathBuf, tx: Sender<Incoming>, ctx: egui::Context) {
@@ -1411,6 +1481,15 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_child_is_no_longer_a_group_to_stop() {
+        let pid = 2_000_000_001u32 as i32;
+        super::remember_group(pid);
+        assert!(super::forget_group(pid));
+        assert!(!super::forget_group(pid), "still listed after it was forgotten");
+    }
+
     #[test]
     #[ignore]
     fn list_tsic_sessions() {

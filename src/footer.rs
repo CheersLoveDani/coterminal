@@ -121,7 +121,7 @@ fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
         let q = query.to_lowercase();
         let mut out: Vec<Suggestion> = LOCAL_COMMANDS
             .iter()
-            .map(|(n, d)| Suggestion::Command { name: n.to_string(), hint: String::new(), description: d.to_string() })
+            .map(|(n, d)| Suggestion::Command { name: n.to_string(), hint: String::new(), description: crate::os::label(d).into_owned() })
             .chain(session.commands.iter().filter(|c| !LOCAL_COMMANDS.iter().any(|(n, _)| *n == c.name)).map(|c| {
                 Suggestion::Command { name: c.name.clone(), hint: c.hint.clone(), description: c.description.clone() }
             }))
@@ -274,7 +274,7 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
         if i.consume_key(Modifiers::NONE, Key::ArrowUp) && n > 0 {
             sel = (sel + n - 1) % n;
         }
-        if i.consume_key(Modifiers::CTRL, Key::Enter) && n > 0 {
+        if i.consume_key(Modifiers::COMMAND, Key::Enter) && n > 0 {
             chosen = Some((sel, true));
         }
         if i.consume_key(Modifiers::NONE, Key::Enter) && n > 0 {
@@ -292,7 +292,7 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Rewind to before a prompt").strong());
-            ui.label(RichText::new("↑↓ pick · enter rewinds the conversation · ctrl+enter also restores files · esc closes").small().color(dim()));
+            ui.label(RichText::new(crate::os::label("↑↓ pick · enter rewinds the conversation · ctrl+enter also restores files · esc closes")).small().color(dim()));
             if n == 0 {
                 ui.label(RichText::new("No prompts to rewind to").small().color(dim()));
             }
@@ -307,7 +307,7 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
                         ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                     }
                     if resp.clicked() {
-                        chosen = Some((k, ui.input(|i| i.modifiers.ctrl)));
+                        chosen = Some((k, ui.input(|i| i.modifiers.command)));
                     }
                     let color = if k == sel { Color32::WHITE } else { gray(0xc8) };
                     let galley = ui.painter().layout_no_wrap(format!("❯ {}", p.text), egui::FontId::monospace(13.0), color);
@@ -859,7 +859,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
             ui.label(RichText::new("(shift+tab to cycle)").small().color(dim()));
         }
         if inp.verbose {
-            ui.label(RichText::new("verbose (ctrl+o)").small().color(dim()));
+            ui.label(RichText::new(crate::os::label("verbose (ctrl+o)")).small().color(dim()));
         }
         let used = ui.min_rect().right().max(left);
         let path = session.cwd.display().to_string();
@@ -900,8 +900,8 @@ fn help_panel(ui: &mut Ui) {
         ui.set_width(ui.available_width());
         egui::Grid::new("help").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
             for (k, v) in rows {
-                ui.label(RichText::new(k).monospace().small().color(crate::theme::cur().key));
-                ui.label(RichText::new(v).small().color(dim()));
+                ui.label(RichText::new(crate::os::label(k)).monospace().small().color(crate::theme::cur().key));
+                ui.label(RichText::new(crate::os::label(v)).small().color(dim()));
                 ui.end_row();
             }
         });
