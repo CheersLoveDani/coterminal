@@ -99,7 +99,7 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                                 if !images.is_empty() {
                                     ui.horizontal_wrapped(|ui| {
                                         for img in images {
-                                            ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).max_size(PROMPT_THUMB).corner_radius(3));
+                                            view::thumb(ui, img, f32::INFINITY, PROMPT_THUMB, 3, Sense::hover());
                                         }
                                     });
                                 }
@@ -113,7 +113,7 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                 FeedItem::Image { entry, img, label } => {
                     let resp = row(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(THUMB).corner_radius(4));
+                            view::thumb(ui, img, 1.0, THUMB, 4, Sense::hover());
                             ui.add(egui::Label::new(RichText::new(label).small().color(dim())).truncate().selectable(false));
                         });
                     });

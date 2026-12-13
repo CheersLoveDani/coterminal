@@ -298,6 +298,7 @@ struct Pane {
 
 struct Derived {
     key: (u64, usize, Status),
+    built: std::time::Instant,
     agents: Vec<AgentInfo>,
     artifacts: Vec<(String, String)>,
     feed: Vec<feed::FeedItem>,
@@ -684,6 +685,7 @@ impl App {
 
     fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool) {
         let mut animate = false;
+        crate::session::set_in_front(ctx.input(|i| i.raw.viewports.values().any(|v| v.focused != Some(false))));
         // What each window is waiting on, and whether a pane in it finished just now. Key 0 is the main window.
         let mut windows: Vec<(u64, Attn, bool)> = vec![(0, Attn::None, false)];
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
@@ -713,7 +715,9 @@ impl App {
         }
         self.signal_taskbar(ctx, &windows);
         if animate && !minimized && (self.highlight_attention || theme::cur().glow) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            // The pulse can tick slowly while no window of ours is in front.
+            let in_front = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused != Some(false)));
+            ctx.request_repaint_after(std::time::Duration::from_millis(if in_front { 50 } else { 150 }));
         }
     }
 
@@ -2542,7 +2546,8 @@ impl App {
         ui.painter().rect_stroke(rect, th.radius, stroke, egui::StrokeKind::Inside);
         // A working Claude: the accent line runs round the whole pane.
         if pane.session.as_ref().is_some_and(|s| s.status == Status::Busy && s.pending.is_empty()) || preview_working() {
-            if anim_on {
+            // Only while its window is in front: behind a game it would redraw everything 30 times a second.
+            if anim_on && ctx.input(|i| i.viewport().focused != Some(false)) {
                 theme::runner(ui.painter(), rect.shrink(1.0), th.radius, th.accent, ctx.input(|i| i.time));
                 ctx.request_repaint_after(std::time::Duration::from_millis(33));
             } else {
@@ -2837,8 +2842,23 @@ impl App {
             }
         }
         let key = (session.rev, session.entries.len(), session.status);
-        if pane.derived.as_ref().is_none_or(|d| d.key != key) {
-            pane.derived = Some(Derived { key, agents: agent_list(session), artifacts: artifact_list(session), feed: feed::collect(session) });
+        // These walk the whole conversation. While text streams in, `rev` moves every frame, so
+        // rebuild at once only when an entry was added or the status changed, else twice a second.
+        const STREAMING_REBUILD: std::time::Duration = std::time::Duration::from_millis(500);
+        let stale = match pane.derived.as_ref() {
+            None => true,
+            Some(d) if d.key == key => false,
+            Some(d) if (d.key.1, d.key.2) != (key.1, key.2) => true,
+            Some(d) => {
+                let due = d.built.elapsed() >= STREAMING_REBUILD;
+                if !due {
+                    ui.ctx().request_repaint_after(STREAMING_REBUILD);
+                }
+                due
+            }
+        };
+        if stale {
+            pane.derived = Some(Derived { key, built: std::time::Instant::now(), agents: agent_list(session), artifacts: artifact_list(session), feed: feed::collect(session) });
         }
         let remote = session.remote_url.clone();
         let d = pane.derived.as_ref().expect("derived lists were just built");
@@ -3256,7 +3276,7 @@ impl eframe::App for App {
                     theme::blob(&p, full.min + vec2(w * (0.80 + 0.10 * (t * 0.09).cos()), h * (0.72 + 0.16 * (t * 0.05).sin())), h * 1.05, th.glow2, 0.11);
                     theme::blob(&p, full.min + vec2(w * (0.55 + 0.22 * (t * 0.04).sin()), h * (0.08 + 0.10 * (t * 0.06).cos())), h * 0.7, th.accent, 0.06);
                     if self.ambient && ui.input(|i| i.viewport().focused != Some(false)) {
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                     }
                 } else {
                     ui.painter().rect_filled(full, 0, th.bg);
@@ -3272,7 +3292,8 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         ui.painter().rect_stroke(ctx.content_rect(), 0, Stroke::new(1.0, gray(0x33)), egui::StrokeKind::Inside);
 
-        if self.dirty {
+        // Dragging a gap changes the layout every frame; write it once, when the mouse lets go.
+        if self.dirty && !ctx.input(|i| i.pointer.any_down()) {
             self.save();
         }
     }

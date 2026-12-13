@@ -32,6 +32,38 @@ pub struct HeightCache {
     pub at_bottom: bool,
 }
 
+thread_local! {
+    static MEMO: std::cell::RefCell<std::collections::HashMap<(std::any::TypeId, u64), (std::rc::Rc<dyn std::any::Any>, u64)>> = Default::default();
+}
+
+/// `make()`, remembered for as long as the same `key` keeps being asked for. Rows on screen are
+/// drawn every frame, so anything worked out from their text (links, tables, previews) goes
+/// through here instead of being redone each time. `make` must not call `memo` itself.
+fn memo<T: 'static>(ctx: &egui::Context, key: impl std::hash::Hash, make: impl FnOnce() -> T) -> std::rc::Rc<T> {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    let key = (std::any::TypeId::of::<T>(), hasher.finish());
+    let frame = ctx.cumulative_frame_nr();
+    MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() > 512 {
+            memo.retain(|_, (_, used)| frame.saturating_sub(*used) < 300);
+        }
+        let slot = memo.entry(key).or_insert_with(|| (std::rc::Rc::new(make()), frame));
+        slot.1 = frame;
+        slot.0.clone().downcast::<T>().expect("the key carries the type")
+    })
+}
+
+/// What a tool result shows, worked out once from its text.
+struct ToolText {
+    lines: usize,
+    preview: String,
+    full: String,
+    urls: Vec<String>,
+}
+
 const OFFSCREEN_MARGIN: f32 = 400.0;
 const TEXTURE_KEEP_MARGIN: f32 = 4000.0;
 
@@ -289,6 +321,17 @@ pub fn transcript(
     }
     heights.rows.resize(session.entries.len(), None);
     let visible = ui.clip_rect().expand2(egui::vec2(0.0, OFFSCREEN_MARGIN));
+    // Rows off screen are not given to the layout one by one: their heights add up here and
+    // one empty block of that size goes in before the next row that is drawn.
+    let spacing = ui.spacing().item_spacing.y;
+    let left = ui.cursor().left();
+    let mut skipped = 0.0f32;
+    let flush = |ui: &mut Ui, skipped: &mut f32| {
+        if *skipped > 0.0 {
+            ui.allocate_space(egui::vec2(width, *skipped - spacing));
+            *skipped = 0.0;
+        }
+    };
     for k in 0..heights.layout.len() {
         let row = heights.layout[k];
         let members = &session.entries[row.start..row.end];
@@ -299,18 +342,21 @@ pub fn transcript(
         }
         let cached = heights.rows[row.start].filter(|(s, _)| *s == sig).map(|(_, h)| h);
         let jumping = jump.as_ref().is_some_and(|j| (row.start..row.end).contains(&j.entry));
-        let top = ui.cursor().top();
+        let top = ui.cursor().top() + skipped;
         let rect = match cached {
             Some(h) if !jumping && (top > visible.bottom() || top + h < visible.top()) => {
                 let far = top > visible.bottom() + TEXTURE_KEEP_MARGIN || top + h < visible.top() - TEXTURE_KEEP_MARGIN;
                 if far && heights.textured.remove(&row.start) {
                     for img in members.iter().flat_map(entry_images) {
                         ui.ctx().forget_image(&img.uri);
+                        forget_thumb(&img.uri);
                     }
                 }
-                ui.allocate_space(egui::vec2(width, h)).1
+                skipped += h + spacing;
+                egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, h))
             }
             _ => {
+                flush(ui, &mut skipped);
                 if members.iter().any(|e| !entry_images(e).is_empty()) {
                     heights.textured.insert(row.start);
                 }
@@ -356,6 +402,7 @@ pub fn transcript(
             ui.ctx().request_repaint();
         }
     }
+    flush(ui, &mut skipped);
     if ui.cursor().top() < visible.top() {
         ui.ctx().request_repaint();
     }
@@ -415,14 +462,8 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Text { text, files } => {
             bullet_row(ui, Color32::WHITE, |ui| {
-                for (k, seg) in split_tables(text).into_iter().enumerate() {
-                    ui.push_id(k, |ui| match seg {
-                        Segment::Md(m) => {
-                            CommonMarkViewer::new().show(ui, md, &linkify(&m, cwd));
-                        }
-                        Segment::Table(rows) => table_ui(ui, &rows),
-                    });
-                }
+                let prepared = memo(ui.ctx(), (text, cwd), || prepare(text, cwd));
+                prepared_ui(ui, md, &prepared);
                 if !files.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for (path, img) in files {
@@ -639,21 +680,25 @@ fn tool_ui(
             return;
         }
         let full = verbose || shell;
-        let lines: Vec<&str> = r.text.lines().collect();
-        let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
+        let shown = memo(ui.ctx(), &r.text, || ToolText {
+            lines: r.text.lines().count(),
+            preview: clip(&r.text.lines().take(4).collect::<Vec<_>>().join("\n"), 600),
+            full: clip(&r.text, 60_000),
+            urls: find_urls(&r.text).into_iter().take(4).collect(),
+        });
         let color = if r.is_error { red() } else { dim() };
         glyph_row(ui, "⎿", |ui| {
-            let body = if full { clip(&r.text, 60_000) } else { clip(&preview, 600) };
+            let body = if full { shown.full.as_str() } else { shown.preview.as_str() };
             ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
-            for url in find_urls(&r.text).into_iter().take(4) {
-                ctrl_link(ui, &url, &url);
+            for url in &shown.urls {
+                ctrl_link(ui, url, url);
             }
-            if !full && (lines.len() > 4 || r.text.len() > 600) {
-                egui::CollapsingHeader::new(RichText::new(format!("… {} lines", lines.len())).small().color(dim()))
+            if !full && (shown.lines > 4 || r.text.len() > 600) {
+                egui::CollapsingHeader::new(RichText::new(format!("… {} lines", shown.lines)).small().color(dim()))
                     .id_salt((id, "full"))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(clip(&r.text, 60_000)).monospace().small()).wrap());
+                            ui.add(egui::Label::new(RichText::new(shown.full.as_str()).monospace().small()).wrap());
                         });
                     });
             }
@@ -861,16 +906,83 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}\n…", &s[..end])
 }
 
+/// The most pixels a thumbnail's texture keeps: twice the largest size one is drawn at.
+const THUMB_PIXELS: (u32, u32) = (864, 624);
+
+enum Thumb {
+    Loading,
+    Ready(egui::TextureHandle),
+    /// Not something to shrink (an animation, or a format that would not decode): drawn the plain way.
+    Plain,
+}
+
+/// Small textures for the pictures in a conversation, by image uri, with each picture's real size.
+static THUMBS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Vec2, Thumb)>>> = std::sync::LazyLock::new(Default::default);
+
+fn forget_thumb(uri: &str) {
+    THUMBS.lock().unwrap().remove(uri);
+}
+
+/// Shrink a picture on another thread and hand the result to the graphics card.
+fn load_thumb(img: &Img, ctx: &egui::Context) {
+    let (uri, bytes, ctx) = (img.uri.clone(), img.bytes.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let made = image::load_from_memory(&bytes).ok().map(|full| {
+            let small = if full.width() > THUMB_PIXELS.0 || full.height() > THUMB_PIXELS.1 { full.thumbnail(THUMB_PIXELS.0, THUMB_PIXELS.1) } else { full };
+            let rgba = small.to_rgba8();
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            ctx.load_texture(uri.clone(), pixels, egui::TextureOptions::LINEAR)
+        });
+        // Scrolled far away while this was loading: the entry is gone and the texture is not wanted.
+        if let Some(slot) = THUMBS.lock().unwrap().get_mut(&uri) {
+            slot.1 = made.map_or(Thumb::Plain, Thumb::Ready);
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Draw a picture at up to `scale` times its own size, inside `max`. A screenshot is far bigger
+/// than it is shown, so what goes to the graphics card is a shrunken copy made in the background;
+/// the full picture is only decoded when it is opened.
+pub fn thumb(ui: &mut Ui, img: &Img, scale: f32, max: Vec2, radius: u8, sense: Sense) -> egui::Response {
+    let plain = |ui: &mut Ui| {
+        let image = egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).max_size(max).corner_radius(radius).sense(sense);
+        ui.add(if scale.is_finite() { image.fit_to_original_size(scale) } else { image })
+    };
+    let (full, texture) = {
+        let mut thumbs = THUMBS.lock().unwrap();
+        let slot = thumbs.entry(img.uri.clone()).or_insert_with(|| {
+            let animated = img.bytes.starts_with(b"GIF8");
+            let size = image::ImageReader::new(std::io::Cursor::new(&img.bytes[..])).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+            match size.filter(|(w, h)| !animated && *w > 0 && *h > 0) {
+                Some((w, h)) => {
+                    load_thumb(img, ui.ctx());
+                    (Vec2::new(w as f32, h as f32), Thumb::Loading)
+                }
+                None => (Vec2::ZERO, Thumb::Plain),
+            }
+        });
+        match &slot.1 {
+            Thumb::Plain => return plain(ui),
+            Thumb::Loading => (slot.0, None),
+            Thumb::Ready(texture) => (slot.0, Some(texture.clone())),
+        }
+    };
+    let size = full * scale.min(max.x / full.x).min(max.y / full.y);
+    match texture {
+        Some(texture) => ui.add(egui::Image::new(egui::load::SizedTexture::new(texture.id(), size)).fit_to_exact_size(size).corner_radius(radius).sense(sense)),
+        None => {
+            let (rect, response) = ui.allocate_exact_size(size, sense);
+            ui.painter().rect_filled(rect, radius, gray(0x1c));
+            response
+        }
+    }
+}
+
 pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
     ui.horizontal_wrapped(|ui| {
         for img in images {
-            let r = ui.add(
-                egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                    .fit_to_original_size(1.2)
-                    .max_size(THUMB)
-                    .corner_radius(4)
-                    .sense(Sense::click()),
-            );
+            let r = thumb(ui, img, 1.2, THUMB, 4, Sense::click());
             if r.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
                 *lightbox = Some(ImageRef::Bytes(img.clone()));
             }
@@ -880,13 +992,7 @@ pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
 
 fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRef>) {
     ui.vertical(|ui| {
-        let r = ui.add(
-            egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                .fit_to_original_size(1.2)
-                .max_size(THUMB)
-                .corner_radius(4)
-                .sense(Sense::click()),
-        );
+        let r = thumb(ui, img, 1.2, THUMB, 4, Sense::click());
         if r.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
             *lightbox = Some(ImageRef::Bytes(img.clone()));
         }
@@ -1198,4 +1304,248 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
     let bottom = border('└', '┴', '┘');
     job.append(bottom.trim_end(), 0.0, fmt(egui::FontFamily::Monospace, line_color));
     ui.add(egui::Label::new(job).extend());
+}
+
+/// Markdown cut into runs of whole top-level blocks, each at least `MD_CHUNK` bytes where the
+/// text allows. A long answer is then drawn (and parsed) only where it is on screen.
+const MD_CHUNK: usize = 1200;
+
+fn md_chunks(text: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    /// Blocks the viewer separates with exactly one blank row, so a cut between two of them
+    /// can be drawn the same as the uncut text.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Plain,
+        List,
+        Other,
+    }
+    // Reference links and footnotes are defined in one block and used in another: keep those whole.
+    let cross_block = text.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with('[') && l.contains("]:")
+    });
+    if text.len() < MD_CHUNK * 2 || cross_block {
+        return vec![text.to_string()];
+    }
+    let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_DEFINITION_LIST | Options::ENABLE_GFM;
+    let mut chunks = Vec::new();
+    let (mut depth, mut start, mut end) = (0usize, 0usize, 0usize);
+    let (mut before, mut current) = (Kind::Other, Kind::Other);
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    current = match tag {
+                        Tag::Paragraph | Tag::CodeBlock(_) | Tag::BlockQuote(_) => Kind::Plain,
+                        Tag::List(_) => Kind::List,
+                        _ => Kind::Other,
+                    };
+                    let clean = before != Kind::Other && current != Kind::Other && !(before == Kind::List && current == Kind::List);
+                    if clean && end - start >= MD_CHUNK && range.start >= end {
+                        chunks.push(text[start..range.start].to_string());
+                        start = range.start;
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = end.max(range.end);
+                    before = current;
+                }
+            }
+            _ if depth == 0 => {
+                end = end.max(range.end);
+                before = Kind::Other;
+            }
+            _ => {}
+        }
+    }
+    chunks.push(text[start..].to_string());
+    chunks
+}
+
+/// The blank space the viewer leaves between two blocks, measured rather than assumed so it
+/// follows the font and whatever the viewer does. Measured once per text size.
+fn seam_gap(ui: &mut Ui, md: &mut CommonMarkCache) -> f32 {
+    thread_local! {
+        static GAP: std::cell::Cell<Option<(u32, u32, f32)>> = const { std::cell::Cell::new(None) };
+    }
+    let body = ui.text_style_height(&egui::TextStyle::Body).to_bits();
+    let scale = ui.ctx().pixels_per_point().to_bits();
+    if let Some((b, s, gap)) = GAP.get() {
+        if (b, s) == (body, scale) {
+            return gap;
+        }
+    }
+    let rect = ui.max_rect();
+    let mut measure = |text: &str| {
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("seam", text.len())).max_rect(rect).invisible());
+        CommonMarkViewer::new().show(&mut child, md, text);
+        child.min_rect().height()
+    };
+    let gap = (measure("x\n\ny") - measure("x") - measure("yy")).max(0.0);
+    GAP.set(Some((body, scale, gap)));
+    gap
+}
+
+/// A message's text, cut up once: tables apart from markdown, long markdown into chunks, paths
+/// turned into links. `seam` marks a chunk that carries on from the one before it.
+struct Prepared {
+    pieces: Vec<(Segment, bool)>,
+    /// The width the heights were measured at, and each piece's height once it has been drawn.
+    heights: std::cell::RefCell<(f32, Vec<Option<f32>>)>,
+}
+
+fn prepare(text: &str, cwd: &Path) -> Prepared {
+    let mut pieces = Vec::new();
+    for seg in split_tables(text) {
+        match seg {
+            // Linking paths asks the disk whether each one exists: once per text, not once per frame.
+            Segment::Md(m) => pieces.extend(md_chunks(&linkify(&m, cwd)).into_iter().enumerate().map(|(k, c)| (Segment::Md(c), k > 0))),
+            table => pieces.push((table, false)),
+        }
+    }
+    Prepared { pieces, heights: Default::default() }
+}
+
+/// Draw the pieces, skipping (but leaving room for) the ones that are off screen.
+fn prepared_ui(ui: &mut Ui, md: &mut CommonMarkCache, prepared: &Prepared) {
+    let width = ui.available_width();
+    let mut heights = prepared.heights.borrow_mut();
+    if heights.0 != width || heights.1.len() != prepared.pieces.len() {
+        *heights = (width, vec![None; prepared.pieces.len()]);
+    }
+    let visible = ui.clip_rect().expand2(egui::vec2(0.0, OFFSCREEN_MARGIN));
+    for (k, (piece, seam)) in prepared.pieces.iter().enumerate() {
+        if *seam {
+            let gap = seam_gap(ui, md) - ui.spacing().item_spacing.y;
+            ui.add_space(gap.max(0.0));
+        }
+        let top = ui.cursor().top();
+        match heights.1[k] {
+            Some(h) if top > visible.bottom() || top + h < visible.top() => {
+                ui.allocate_space(egui::vec2(width, h));
+            }
+            _ => {
+                let drawn = ui.push_id(k, |ui| match piece {
+                    Segment::Md(m) => {
+                        CommonMarkViewer::new().show(ui, md, m);
+                    }
+                    Segment::Table(rows) => table_ui(ui, rows),
+                });
+                heights.1[k] = Some(drawn.response.rect.height());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod md_tests {
+    use super::*;
+
+    fn long_answer() -> String {
+        let para = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ".repeat(4);
+        let mut text = String::new();
+        for k in 0..12 {
+            text.push_str(&format!("## Section {k}\n\n{para}\n\n- one `x.rs`\n- two\n  - nested\n\n{para}\n\n```rust\nfn main() {{\n    println!(\"{k}\");\n}}\n```\n\n> quoted {k}\n\n1. first\n2. second\n\n---\n\n{para}\n\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn chunks_cover_the_text_and_cut_between_blocks() {
+        let text = long_answer();
+        let chunks = md_chunks(&text);
+        assert!(chunks.len() > 4, "a long answer is cut up, got {}", chunks.len());
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[1..] {
+            assert!(!chunk.starts_with("##") && !chunk.starts_with("---"), "no cut next to a heading or rule: {:?}", &chunk[..20]);
+        }
+        assert_eq!(md_chunks("short").len(), 1);
+        let refs = format!("{text}\n[a]: https://example.com\n");
+        assert_eq!(md_chunks(&refs).len(), 1);
+    }
+
+    #[test]
+    fn chunked_text_is_as_tall_as_whole_text() {
+        for size in [12.5f32, 16.0, 21.0] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| {
+                s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(size));
+                s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
+            });
+            let mut md = CommonMarkCache::default();
+            let text = long_answer();
+            let prepared = prepare(&text, Path::new("."));
+            let seams = prepared.pieces.iter().filter(|(_, seam)| *seam).count();
+            assert!(seams > 3);
+            let (mut whole, mut chunked) = (0.0, 0.0);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 60000.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    whole = ui.push_id("whole", |ui| CommonMarkViewer::new().show(ui, &mut md, &text)).response.rect.height();
+                    chunked = ui.push_id("chunked", |ui| prepared_ui(ui, &mut md, &prepared)).response.rect.height();
+                });
+                out.textures_delta.clear();
+            }
+            assert!((whole - chunked).abs() <= 0.5 * seams as f32, "size {size}: whole {whole} vs chunked {chunked} over {seams} seams");
+        }
+    }
+
+    /// The transcript must be exactly as long whether everything is drawn or only what is on
+    /// screen: rows and chunks that are skipped have to leave the room they would have taken.
+    #[test]
+    fn skipping_off_screen_rows_keeps_the_length() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.spacing.scroll.floating = true);
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        for k in 0..6 {
+            session.entries.push(Entry::User { text: format!("prompt {k}\nsecond line"), images: Vec::new() });
+            session.entries.push(Entry::Thinking("hm".into()));
+            session.entries.push(Entry::Tool {
+                id: format!("t{k}"),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "cargo build"}),
+                result: Some(ToolResult { text: "line\n".repeat(30), images: Vec::new(), is_error: false }),
+                children: Vec::new(),
+            });
+            session.entries.push(Entry::Tool {
+                id: format!("r{k}"),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "src/main.rs"}),
+                result: Some(ToolResult { text: "fn main() {}\n".repeat(12), images: Vec::new(), is_error: false }),
+                children: Vec::new(),
+            });
+            session.entries.push(Entry::Tool { id: format!("g{k}"), name: "Grep".into(), input: serde_json::json!({"pattern": "x"}), result: Some(ToolResult { text: "a\nb".into(), images: Vec::new(), is_error: false }), children: Vec::new() });
+            session.entries.push(Entry::Text { text: format!("{}\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table {k}.", long_answer()), files: Vec::new() });
+            session.entries.push(Entry::Info("note".into()));
+            session.entries.push(Entry::Done { duration_ms: 1200, cost: 0.1, turns: 3 });
+        }
+        let mut md = CommonMarkCache::default();
+        let mut heights = HeightCache::default();
+        let mut length = |screen: f32, offset: f32| {
+            let mut out = 0.0;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, screen))), ..Default::default() };
+                let mut full = ctx.run_ui(input, |ui| {
+                    let area = egui::ScrollArea::vertical().vertical_scroll_offset(offset).auto_shrink([false, false]).show(ui, |ui| {
+                        transcript(ui, &session, &mut md, &mut None, false, &mut None, &mut heights);
+                    });
+                    out = area.content_size.y;
+                });
+                full.textures_delta.clear();
+            }
+            out
+        };
+        let all = length(400_000.0, 0.0);
+        assert!(all > 20_000.0, "the test conversation is long: {all}");
+        for offset in [0.0, all * 0.2, all * 0.5, all * 0.77, all - 700.0] {
+            let seen = length(700.0, offset);
+            assert!((seen - all).abs() < 2.0, "at offset {offset}: {seen} vs {all}");
+        }
+    }
 }

@@ -718,17 +718,42 @@ impl CodeBlock {
         ui: &Ui,
         text: &str,
     ) -> egui::text::LayoutJob {
+        use std::hash::{Hash, Hasher};
+        thread_local! {
+            // Highlighting is slow and this runs every frame for every code block on screen,
+            // so keep the result for as long as the same block keeps being drawn.
+            static JOBS: std::cell::RefCell<HashMap<u64, (egui::text::LayoutJob, u64)>> = Default::default();
+        }
+        let theme = cache.curr_theme(ui, options);
+        let font = TextStyle::Monospace.resolve(ui.style());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (text, extension, &theme.name, font.size.to_bits(), ui.visuals().dark_mode).hash(&mut hasher);
+        let key = hasher.finish();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let known = JOBS.with(|jobs| {
+            let mut jobs = jobs.borrow_mut();
+            if jobs.len() > 256 {
+                jobs.retain(|_, (_, used)| frame.saturating_sub(*used) < 300);
+            }
+            jobs.get_mut(&key).map(|slot| {
+                slot.1 = frame;
+                slot.0.clone()
+            })
+        });
+        if let Some(job) = known {
+            return job;
+        }
+
         let syntax = cache
             .ps
             .find_syntax_by_token(extension)
             .unwrap_or_else(|| cache.ps.find_syntax_plain_text());
 
         let mut job = egui::text::LayoutJob::default();
-        let theme = cache.curr_theme(ui, options);
         let plain = theme.settings.foreground.map(syntect_color_to_egui);
         let unreal = matches!(extension, "cpp" | "c++" | "cxx" | "cc" | "h" | "hpp" | "hxx" | "inl" | "c" | "cs");
         let mut h = HighlightLines::new(syntax, theme);
-        let font = TextStyle::Monospace.resolve(ui.style());
+        let adjust = cell_adjust(ui, font.size);
 
         for line in LinesWithEndings::from(text) {
             let ranges = h.highlight_line(line, &cache.ps).unwrap();
@@ -736,7 +761,7 @@ impl CodeBlock {
                 let color = syntect_color_to_egui(v.0.foreground);
                 let italics = v.0.font_style.contains(syntect::highlighting::FontStyle::ITALIC);
                 let mut fmt = egui::TextFormat::simple(font.clone(), color);
-                fmt.extra_letter_spacing = cell_adjust(ui, font.size);
+                fmt.extra_letter_spacing = adjust;
                 fmt.line_height = Some((font.size * 1.2).round());
                 fmt.italics = italics;
                 if unreal && (Some(color) == plain || color == egui::Color32::from_rgb(0xdc, 0xdc, 0xaa)) {
@@ -746,6 +771,7 @@ impl CodeBlock {
                 }
             }
         }
+        JOBS.with(|jobs| jobs.borrow_mut().insert(key, (job.clone(), frame)));
         job
     }
 }
@@ -1660,7 +1686,7 @@ pub fn prepare_show(cache: &mut CommonMarkCache, ctx: &egui::Context) {
 pub fn open_target(ctx: &egui::Context, target: &str) {
     match target.strip_prefix("file:///") {
         Some(_) => {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("claude-grid-open-file"), target.to_string()));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("coterminal-open-file"), target.to_string()));
         }
         None => ctx.open_url(egui::OpenUrl::new_tab(target)),
     }

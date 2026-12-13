@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 
 const VISIBLE_REPAINT: Duration = Duration::from_millis(33);
 const HIDDEN_REPAINT: Duration = Duration::from_secs(1);
+/// How often streaming output redraws a pane that is on screen while another app is in front.
+const BEHIND_REPAINT: Duration = Duration::from_millis(200);
+
+static IN_FRONT: AtomicBool = AtomicBool::new(true);
+
+/// Tell the readers whether one of the app's windows is the one being used.
+pub fn set_in_front(on: bool) {
+    IN_FRONT.store(on, Ordering::Relaxed);
+}
 
 #[derive(Clone)]
 pub struct Img {
@@ -132,8 +141,15 @@ enum Incoming {
     Line(String),
     Stderr(String),
     Bash(String, String),
-    History(Vec<Value>),
+    History(History),
     Exited,
+}
+
+/// An earlier conversation, already turned into entries on the thread that read it.
+struct History {
+    entries: Vec<Entry>,
+    tool_index: HashMap<String, usize>,
+    user_marks: Vec<(usize, String)>,
 }
 
 pub struct Session {
@@ -191,8 +207,21 @@ impl Session {
         env: &[(String, String)],
         ctx: &egui::Context,
     ) -> Self {
+        let mut session = Self::blank(cwd, resume, ctx);
+        let tx = session.tx.clone();
+
+        if let Some(id) = resume {
+            session.loading_history = true;
+            spawn_history_reader(id.to_string(), cwd.to_path_buf(), tx.clone(), ctx.clone());
+        }
+        session.start(cwd, resume, extra_args, env, tx, ctx);
+        session
+    }
+
+    /// A session with nothing in it and no Claude behind it yet.
+    pub(crate) fn blank(cwd: &Path, resume: Option<&str>, ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
-        let mut session = Self {
+        Self {
             entries: Vec::new(),
             status: Status::Starting,
             session_id: resume.map(str::to_string),
@@ -237,13 +266,11 @@ impl Session {
             discard_turn: false,
             pending_rewind: None,
             visible: Arc::new(AtomicBool::new(true)),
-        };
-
-        if let Some(id) = resume {
-            session.loading_history = true;
-            spawn_history_reader(id.to_string(), tx.clone(), ctx.clone());
         }
+    }
 
+    fn start(&mut self, cwd: &Path, resume: Option<&str>, extra_args: &[String], env: &[(String, String)], tx: Sender<Incoming>, ctx: &egui::Context) {
+        let session = self;
         let mut cmd = Command::new("claude");
         cmd.args([
             "-p",
@@ -278,7 +305,7 @@ impl Session {
             Err(e) => {
                 session.entries.push(Entry::Error(format!("Could not start `claude`: {e}")));
                 session.status = Status::Exited;
-                return session;
+                return;
             }
         };
 
@@ -294,24 +321,16 @@ impl Session {
         session.status = Status::Idle;
         session.write_line(&json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize", "promptSuggestions": true}}));
         session.set_remote(true);
-        session
     }
 
-    fn apply_history(&mut self, lines: Vec<Value>) {
+    fn apply_history(&mut self, history: History) {
         self.loading_history = false;
-        if lines.is_empty() {
+        if history.entries.is_empty() {
             return;
         }
-        let live = std::mem::take(&mut self.entries);
-        let live_index = std::mem::take(&mut self.tool_index);
-        let live_marks = std::mem::take(&mut self.user_marks);
-        for v in &lines {
-            match v.get("type").and_then(Value::as_str) {
-                Some("user") => self.on_user(v, true),
-                Some("assistant") => self.on_assistant(v, true),
-                _ => {}
-            }
-        }
+        let live = std::mem::replace(&mut self.entries, history.entries);
+        let live_index = std::mem::replace(&mut self.tool_index, history.tool_index);
+        let live_marks = std::mem::replace(&mut self.user_marks, history.user_marks);
         self.entries.push(Entry::Info("── resumed ──".into()));
         let offset = self.entries.len();
         self.tool_index.extend(live_index.into_iter().map(|(id, i)| (id, i + offset)));
@@ -1330,10 +1349,20 @@ fn close_with_app(child: &Child) {
     }
 }
 
-fn spawn_history_reader(id: String, tx: Sender<Incoming>, ctx: egui::Context) {
+/// Read an earlier conversation and build its entries here, off the UI thread: decoding its
+/// images and looking up the files it mentions can take a while for a long one.
+fn spawn_history_reader(id: String, cwd: PathBuf, tx: Sender<Incoming>, ctx: egui::Context) {
     std::thread::spawn(move || {
-        let lines = read_history(&id);
-        let _ = tx.send(Incoming::History(lines));
+        let mut built = Session::blank(&cwd, None, &ctx);
+        for v in read_history(&id) {
+            match v.get("type").and_then(Value::as_str) {
+                Some("user") => built.on_user(&v, true),
+                Some("assistant") => built.on_assistant(&v, true),
+                _ => {}
+            }
+        }
+        let history = History { entries: std::mem::take(&mut built.entries), tool_index: std::mem::take(&mut built.tool_index), user_marks: std::mem::take(&mut built.user_marks) };
+        let _ = tx.send(Incoming::History(history));
         ctx.request_repaint();
     });
 }
@@ -1368,7 +1397,11 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
             if tx.send(wrap(line)).is_err() {
                 return;
             }
-            let delay = if visible.load(Ordering::Relaxed) { VISIBLE_REPAINT } else { HIDDEN_REPAINT };
+            let delay = match (visible.load(Ordering::Relaxed), IN_FRONT.load(Ordering::Relaxed)) {
+                (true, true) => VISIBLE_REPAINT,
+                (true, false) => BEHIND_REPAINT,
+                (false, _) => HIDDEN_REPAINT,
+            };
             ctx.request_repaint_after(delay);
         }
         let _ = tx.send(Incoming::Exited);

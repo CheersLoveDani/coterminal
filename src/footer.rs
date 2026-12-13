@@ -50,6 +50,8 @@ pub struct InputState {
     pub resume_sel: usize,
     pub help: bool,
     pub files: Option<Vec<String>>,
+    /// The last `@` query and what it matched, so the file list is searched per keystroke, not per frame.
+    pub file_hits: Option<(String, Vec<String>)>,
     pub card_sel: usize,
     pub card_text: String,
     pub q_index: usize,
@@ -136,14 +138,18 @@ fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
     let Some(query) = token.strip_prefix('@') else { return Vec::new() };
     let files = inp.files.get_or_insert_with(|| list_files(&session.cwd));
     let q = query.to_lowercase().replace('\\', "/");
-    let mut hits: Vec<(bool, &String)> = files
-        .iter()
-        .filter(|f| f.to_lowercase().contains(&q))
-        .map(|f| (!f.rsplit('/').next().unwrap_or(f).to_lowercase().contains(&q), f))
-        .take(400)
-        .collect();
-    hits.sort_by_key(|(name_miss, f)| (*name_miss, f.len()));
-    hits.into_iter().take(8).map(|(_, f)| Suggestion::File(f.clone())).collect()
+    if inp.file_hits.as_ref().is_none_or(|(asked, _)| *asked != q) {
+        let mut hits: Vec<(bool, &String)> = files
+            .iter()
+            .filter(|f| f.to_lowercase().contains(&q))
+            .map(|f| (!f.rsplit('/').next().unwrap_or(f).to_lowercase().contains(&q), f))
+            .take(400)
+            .collect();
+        hits.sort_by_key(|(name_miss, f)| (*name_miss, f.len()));
+        let found = hits.into_iter().take(8).map(|(_, f)| f.clone()).collect();
+        inp.file_hits = Some((q, found));
+    }
+    inp.file_hits.iter().flat_map(|(_, found)| found).map(|f| Suggestion::File(f.clone())).collect()
 }
 
 fn arg_suggestions(cmd: &str, rest: &str, session: &Session) -> Vec<Suggestion> {
