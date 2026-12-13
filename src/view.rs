@@ -414,7 +414,7 @@ pub fn transcript(
     }
     if !session.live_text.is_empty() {
         bullet_row(ui, Color32::WHITE, |ui| {
-            CommonMarkViewer::new().show(ui, md, &session.live_text);
+            live_ui(ui, md, &session.live_text, &session.cwd);
         });
     }
     prompt_above.filter(|&(_, bottom)| bottom < viewport_top).map(|(i, _)| i)
@@ -1311,9 +1311,25 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
 const MD_CHUNK: usize = 1200;
 
 fn md_chunks(text: &str) -> Vec<String> {
+    if text.len() < MD_CHUNK * 2 {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for cut in clean_cuts(text) {
+        if cut - start >= MD_CHUNK {
+            chunks.push(text[start..cut].to_string());
+            start = cut;
+        }
+    }
+    chunks.push(text[start..].to_string());
+    chunks
+}
+
+/// Where markdown can be cut in two and still be drawn the same: the start of each top-level
+/// block that follows another, when the viewer puts exactly one blank row between the two.
+fn clean_cuts(text: &str) -> Vec<usize> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
-    /// Blocks the viewer separates with exactly one blank row, so a cut between two of them
-    /// can be drawn the same as the uncut text.
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Plain,
@@ -1325,12 +1341,12 @@ fn md_chunks(text: &str) -> Vec<String> {
         let l = l.trim_start();
         l.starts_with('[') && l.contains("]:")
     });
-    if text.len() < MD_CHUNK * 2 || cross_block {
-        return vec![text.to_string()];
+    if cross_block {
+        return Vec::new();
     }
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_DEFINITION_LIST | Options::ENABLE_GFM;
-    let mut chunks = Vec::new();
-    let (mut depth, mut start, mut end) = (0usize, 0usize, 0usize);
+    let mut cuts = Vec::new();
+    let (mut depth, mut end) = (0usize, 0usize);
     let (mut before, mut current) = (Kind::Other, Kind::Other);
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
@@ -1342,9 +1358,8 @@ fn md_chunks(text: &str) -> Vec<String> {
                         _ => Kind::Other,
                     };
                     let clean = before != Kind::Other && current != Kind::Other && !(before == Kind::List && current == Kind::List);
-                    if clean && end - start >= MD_CHUNK && range.start >= end {
-                        chunks.push(text[start..range.start].to_string());
-                        start = range.start;
+                    if clean && range.start >= end {
+                        cuts.push(range.start);
                     }
                 }
                 depth += 1;
@@ -1363,8 +1378,24 @@ fn md_chunks(text: &str) -> Vec<String> {
             _ => {}
         }
     }
-    chunks.push(text[start..].to_string());
-    chunks
+    cuts
+}
+
+/// Text that is still arriving. Only its last block can change, so everything before that is
+/// prepared once (and skipped when off screen) and just the tail is parsed again each frame.
+fn live_ui(ui: &mut Ui, md: &mut CommonMarkCache, text: &str, cwd: &Path) {
+    // A block is only known to be over once a blank line follows it, so the settled part is
+    // looked for again each time the text gains one, not on every token.
+    let settled = text.rfind("\n\n").map_or("", |blank| &text[..blank + 2]);
+    let cut = *memo(ui.ctx(), ("live", settled), || clean_cuts(settled).last().copied().unwrap_or(0));
+    let (done, tail) = text.split_at(cut);
+    if !done.is_empty() {
+        let prepared = memo(ui.ctx(), (done, cwd), || prepare(done, cwd));
+        ui.push_id("done", |ui| prepared_ui(ui, md, &prepared));
+        let gap = seam_gap(ui, md) - ui.spacing().item_spacing.y;
+        ui.add_space(gap.max(0.0));
+    }
+    ui.push_id("tail", |ui| CommonMarkViewer::new().show(ui, md, tail));
 }
 
 /// The blank space the viewer leaves between two blocks, measured rather than assumed so it
@@ -1547,5 +1578,34 @@ mod md_tests {
             let seen = length(700.0, offset);
             assert!((seen - all).abs() < 2.0, "at offset {offset}: {seen} vs {all}");
         }
+    }
+
+    /// Text drawn while it streams (settled part and tail apart) is as tall as the same text
+    /// drawn in one go, wherever the stream happens to have got to.
+    #[test]
+    fn streaming_text_is_as_tall_as_whole_text() {
+        let ctx = egui::Context::default();
+        let mut md = CommonMarkCache::default();
+        let text = long_answer();
+        let mut split = 0;
+        for upto in (300..text.len()).step_by(733) {
+            let so_far = &text[..upto];
+            let (mut whole, mut live) = (0.0, 0.0);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 60000.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    whole = ui.push_id("whole", |ui| CommonMarkViewer::new().show(ui, &mut md, so_far)).response.rect.height();
+                    live = ui.push_id("live", |ui| live_ui(ui, &mut md, so_far, Path::new("."))).response.rect.height();
+                });
+                out.textures_delta.clear();
+            }
+            let settled = so_far.rfind("\n\n").map_or("", |blank| &so_far[..blank + 2]);
+            let cut = clean_cuts(settled).last().copied().unwrap_or(0);
+            split += (cut > 0) as usize;
+            let seams = 1 + md_chunks(&so_far[..cut]).len();
+            assert!((whole - live).abs() <= 0.5 * seams as f32, "at {upto} (cut {cut}): whole {whole} vs live {live}");
+        }
+        assert!(split > 5, "most stream positions have a settled part: {split}");
     }
 }
