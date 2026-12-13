@@ -170,6 +170,10 @@ fn preview_working() -> bool {
     *ON.get_or_init(|| std::env::args().any(|a| a == "--preview-working"))
 }
 
+fn detached_title(tab: &str) -> String {
+    format!("{tab} · Coterminal")
+}
+
 fn detached_id(tab: u64) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("tab", tab))
 }
@@ -515,6 +519,8 @@ pub struct App {
     prefs_owner: u64,
     /// The geometry each detached window was opened with.
     geom: std::collections::HashMap<u64, Option<[f32; 4]>>,
+    /// What each window's taskbar button has been told: the flash and the badge. Key 0 is the main window.
+    signalled: std::collections::HashMap<u64, (Attn, Attn)>,
     /// Pane rects and last grid area of each detached window, by tab id.
     views: std::collections::HashMap<u64, (Vec<(usize, Rect)>, Option<Rect>)>,
     pane_rects: Vec<(usize, Rect)>,
@@ -582,6 +588,7 @@ impl App {
             file_owner: 0,
             prefs_owner: 0,
             geom: Default::default(),
+            signalled: Default::default(),
             views: Default::default(),
             pane_rects: Vec::new(),
             lightbox: None,
@@ -640,20 +647,20 @@ impl App {
         write_state(json, wait);
     }
 
-    fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool, window_focused: bool) {
-        let mut needs_attention = false;
-        let mut needs_input = false;
+    fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool) {
         let mut animate = false;
+        // What each window is waiting on, and whether a pane in it finished just now. Key 0 is the main window.
+        let mut windows: Vec<(u64, Attn, bool)> = vec![(0, Attn::None, false)];
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            let key = if tab.cfg.detached { tab.cfg.id } else { 0 };
+            let (mut level, mut finished) = (Attn::None, false);
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(s) = pane.session.as_mut() else { continue };
                 s.set_visible((tab.cfg.detached || (!minimized && ti == self.active)) && tab.zoomed.is_none_or(|z| z == pi));
                 let before = s.session_id.clone();
                 let was_unseen = s.unseen;
-                let was_blocked = !s.pending.is_empty();
                 s.poll();
-                needs_attention |= s.unseen && !was_unseen;
-                needs_input |= !s.pending.is_empty() && !was_blocked;
+                finished |= s.unseen && !was_unseen;
                 animate |= !s.pending.is_empty() || (theme::cur().glow && (ti == self.active || tab.cfg.detached) && s.status == Status::Busy);
                 if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
                     pane.saved_id = s.session_id.clone();
@@ -662,14 +669,57 @@ impl App {
                 if (ti == self.active || tab.cfg.detached) && pi == tab.focused {
                     s.unseen = false;
                 }
+                level = level.max(attn_of(s));
+            }
+            match windows.iter_mut().find(|w| w.0 == key) {
+                Some(w) => *w = (key, w.1.max(level), w.2 || finished),
+                None => windows.push((key, level, finished)),
             }
         }
-        if self.flash_taskbar && (needs_attention || needs_input) && (minimized || !window_focused) {
-            let kind = if needs_input { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Informational };
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
-        }
+        self.signal_taskbar(ctx, &windows);
         if animate && !minimized && (self.highlight_attention || theme::cur().glow) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Flash and badge each window's taskbar button while something in it waits on the user.
+    fn signal_taskbar(&mut self, ctx: &egui::Context, windows: &[(u64, Attn, bool)]) {
+        self.signalled.retain(|key, _| windows.iter().any(|w| w.0 == *key));
+        let th = theme::cur();
+        for &(key, level, finished) in windows {
+            let id = if key == 0 { egui::ViewportId::ROOT } else { detached_id(key) };
+            let away = ctx.input(|i| i.raw.viewports.get(&id).is_some_and(|v| v.focused == Some(false) || v.minimized == Some(true)));
+            let (flashed, badged) = self.signalled.entry(key).or_insert((Attn::None, Attn::None));
+            let level = if self.flash_taskbar { level } else { Attn::None };
+            // The flash: Windows stops it by itself once the window comes to the front.
+            let attention = |kind| ctx.send_viewport_cmd_to(id, egui::ViewportCommand::RequestUserAttention(kind));
+            if !away {
+                *flashed = Attn::None;
+            } else if level == Attn::Input && *flashed < Attn::Input {
+                attention(egui::UserAttentionType::Critical);
+                *flashed = Attn::Input;
+            } else if level < Attn::Input && *flashed == Attn::Input {
+                attention(egui::UserAttentionType::Reset);
+                *flashed = Attn::None;
+            } else if self.flash_taskbar && finished && *flashed < Attn::Done {
+                attention(egui::UserAttentionType::Informational);
+                *flashed = Attn::Done;
+            }
+            // The badge stays for as long as the window has something waiting, focused or not.
+            if level != *badged {
+                let title = match self.tabs.iter().find(|t| key != 0 && t.cfg.id == key) {
+                    Some(tab) => detached_title(&tab.cfg.name),
+                    None => "Coterminal".to_string(),
+                };
+                let color = match level {
+                    Attn::None => None,
+                    Attn::Done => Some(th.green),
+                    Attn::Input => Some(th.attention),
+                };
+                if crate::os::badge(&title, color.map(|c| [c.r(), c.g(), c.b()])) {
+                    *badged = level;
+                }
+            }
         }
     }
 
@@ -1500,7 +1550,7 @@ impl App {
                         widgets::toggle(ui, &mut self.highlight_attention, "Highlight the pane and its tab");
                     });
                     widgets::row(ui, "In the background", |ui| {
-                        widgets::toggle(ui, &mut self.flash_taskbar, "Flash the taskbar");
+                        widgets::toggle(ui, &mut self.flash_taskbar, "Flash and badge the taskbar icon");
                     });
 
                     widgets::section(ui, "Windows", "");
@@ -1737,7 +1787,7 @@ impl App {
         self.geom.retain(|id, _| ids.contains(id));
         for id in ids {
             let Some(index) = self.tabs.iter().position(|t| t.cfg.id == id) else { continue };
-            let title = format!("{} · Coterminal", self.tabs[index].cfg.name);
+            let title = detached_title(&self.tabs[index].cfg.name);
             let saved = self.tabs[index].cfg.window;
             let [x, y, w, h] = self.geom.entry(id).or_insert(saved).unwrap_or([f32::NAN, f32::NAN, 1100.0, 760.0]);
             let mut builder = egui::ViewportBuilder::default();
@@ -3083,8 +3133,7 @@ impl eframe::App for App {
             }
         }
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        let window_focused = ctx.input(|i| i.viewport().focused != Some(false));
-        self.poll_sessions(&ctx, minimized, window_focused);
+        self.poll_sessions(&ctx, minimized);
         self.detached_windows(&ctx);
         self.fix_active();
         self.main_active = self.active;
