@@ -27,6 +27,9 @@ pub struct HeightCache {
     layout: Vec<Row>,
     layout_len: usize,
     textured: std::collections::HashSet<usize>,
+    seen_width: f32,
+    anchor: Option<(usize, f32)>,
+    pub at_bottom: bool,
 }
 
 const OFFSCREEN_MARGIN: f32 = 400.0;
@@ -268,10 +271,18 @@ pub fn transcript(
     let viewport_top = ui.clip_rect().top();
     let mut prompt_above: Option<(usize, f32)> = None;
     let width = ui.available_width();
-    if heights.width != width || heights.verbose != verbose {
+    let settled = heights.seen_width == width || heights.rows.is_empty();
+    heights.seen_width = width;
+    let mut restore: Option<(usize, f32)> = None;
+    if heights.verbose != verbose || (heights.width != width && settled) {
         let textured = std::mem::take(&mut heights.textured);
-        *heights = HeightCache { width, verbose, textured, ..Default::default() };
+        restore = heights.anchor.filter(|_| !heights.at_bottom && !heights.rows.is_empty());
+        *heights = HeightCache { width, verbose, textured, seen_width: width, at_bottom: heights.at_bottom, ..Default::default() };
+    } else if heights.width != width {
+        ui.ctx().request_repaint();
     }
+    let stable = heights.width == width && restore.is_none();
+    let mut anchor: Option<(usize, f32)> = None;
     if heights.layout_len != session.entries.len() || heights.layout.is_empty() {
         heights.layout = transcript_rows(&session.entries, verbose);
         heights.layout_len = session.entries.len();
@@ -312,6 +323,14 @@ pub fn transcript(
                 rect
             }
         };
+        if anchor.is_none() && rect.bottom() > viewport_top {
+            anchor = Some((row.start, rect.top() - viewport_top));
+        }
+        if let Some((_, offset)) = restore.filter(|(entry, _)| (row.start..row.end).contains(entry)) {
+            let delta = viewport_top + offset - rect.top();
+            ui.scroll_with_delta_animation(egui::vec2(0.0, delta), egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
         if matches!(members[0], Entry::User { .. }) && session.is_queued_entry(row.start) {
             ui.painter().text(
                 rect.right_top() + egui::vec2(-8.0, 6.0),
@@ -339,6 +358,9 @@ pub fn transcript(
     }
     if ui.cursor().top() < visible.top() {
         ui.ctx().request_repaint();
+    }
+    if stable {
+        heights.anchor = anchor;
     }
     if jump.as_ref().is_some_and(|j| j.entry >= session.entries.len() || j.at.elapsed().as_secs_f32() > JUMP_FLASH_SECS) {
         *jump = None;
