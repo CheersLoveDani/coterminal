@@ -33,6 +33,7 @@ fn main() -> eframe::Result {
             }
         }
     }
+    os::raise_gpu_priority();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Coterminal")

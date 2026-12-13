@@ -26,6 +26,24 @@ pub fn cursor() -> Option<(f32, f32)> {
 
 use std::ffi::c_void;
 
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: *mut c_void, class: i32) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+}
+
+/// Ask Windows to schedule this app's drawing ahead of normal-priority apps on the graphics card.
+/// A game that keeps the card busy otherwise makes every frame here wait its turn. The app draws
+/// little, so the game gives up next to nothing.
+pub fn raise_gpu_priority() {
+    const HIGH: i32 = 4;
+    unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), HIGH) };
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EnumThreadWindows(thread: u32, visit: unsafe extern "system" fn(*mut c_void, isize) -> i32, param: isize) -> i32;
