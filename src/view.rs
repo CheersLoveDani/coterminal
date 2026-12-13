@@ -232,7 +232,7 @@ fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCac
     }
     bullet_row(ui, color, |ui| {
         let r = ui.add(egui::Label::new(RichText::new(label).monospace().color(gray(0xcc))).truncate().sense(Sense::click()));
-        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show each call (ctrl+o shows everything)").clicked() {
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::os::label("Show each call (ctrl+o shows everything)")).clicked() {
             ui.data_mut(|d| d.insert_temp(open_id, !open));
         }
     });
@@ -577,11 +577,11 @@ fn tool_ui(
         let file = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str);
         let r = ui.add(egui::Label::new(header).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
         let r = match file {
-            Some(_) => r.on_hover_text("Click to expand · ctrl+click to view the file"),
+            Some(_) => r.on_hover_text(crate::os::label("Click to expand · ctrl+click to view the file")),
             None => r,
         };
         if r.clicked() {
-            match file.filter(|_| ui.input(|i| i.modifiers.ctrl)) {
+            match file.filter(|_| ui.input(|i| i.modifiers.command)) {
                 Some(path) => {
                     let line = input.get("offset").and_then(Value::as_u64).unwrap_or(1);
                     request_open_file(ui.ctx(), &format!("file:///{}#L{line}", path.replace('\\', "/")));
@@ -676,11 +676,11 @@ pub fn find_urls(text: &str) -> Vec<String> {
 
 pub fn ctrl_link(ui: &mut Ui, text: &str, target: &str) {
     let color = ui.visuals().hyperlink_color;
-    let ctrl = ui.input(|i| i.modifiers.ctrl);
+    let ctrl = ui.input(|i| i.modifiers.command);
     let r = ui
         .add(egui::Label::new(RichText::new(text).color(color).underline()).sense(Sense::click()))
         .on_hover_cursor(if ctrl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
-        .on_hover_text(format!("{}\nCtrl+click to open", target.strip_prefix("file:///").unwrap_or(target)));
+        .on_hover_text(format!("{}\n{}", target.strip_prefix("file:///").unwrap_or(target), crate::os::label("Ctrl+click to open")));
     if r.clicked() && ctrl {
         open_target(ui.ctx(), target);
     }
@@ -704,24 +704,19 @@ fn resolve_target(s: &str, cwd: &std::path::Path) -> Option<String> {
             }
         }
     }
-    let b = p.as_bytes();
-    let absolute = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let absolute = crate::paths::is_absolute_at(p.as_bytes(), 0);
     let relative = !absolute && (p.contains('/') || p.contains('\\') || p.rsplit_once('.').is_some_and(|(n, e)| !n.is_empty() && (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric())));
     if !absolute && !relative {
         return None;
     }
-    let path = if absolute { std::path::PathBuf::from(p) } else { cwd.join(p) };
+    let path = if absolute { crate::paths::expand_home(p) } else { cwd.join(p) };
     if !path.exists() {
         return None;
     }
-    let full = path.to_string_lossy().replace('\\', "/");
-    if full.contains(['<', '>']) {
+    if path.to_string_lossy().contains(['<', '>']) {
         return None;
     }
-    Some(match line {
-        Some(n) if path.is_file() => format!("file:///{full}#L{n}"),
-        _ => format!("file:///{full}"),
-    })
+    Some(crate::paths::to_url(&path, line.as_deref().filter(|_| path.is_file())))
 }
 
 fn linkify(text: &str, cwd: &std::path::Path) -> String {
@@ -769,7 +764,7 @@ fn linkify(text: &str, cwd: &std::path::Path) -> String {
             }
             let at_word = matches!(prev, ' ' | '\t' | '\n' | '*' | '_') || i == 0;
             let is_url = line[i..].starts_with("https://") || line[i..].starts_with("http://");
-            let is_path = bytes.len() > i + 2 && bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && matches!(bytes[i + 2], b'\\' | b'/');
+            let is_path = crate::paths::is_absolute_at(bytes, i);
             if bracket == 0 && at_word && (is_url || is_path) {
                 let mut end = i;
                 while end < line.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b')' | b'>' | b'`' | b'"' | b']' | b'\'' | b',' | b'*') {
@@ -910,14 +905,9 @@ pub struct FileView {
 
 pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
     let target: String = ctx.data_mut(|d| d.remove_temp(egui::Id::NULL.with(OPEN_FILE_KEY)))?;
-    let rest = target.strip_prefix("file:///")?;
-    let (path, line) = match rest.rsplit_once("#L") {
-        Some((p, n)) => (p, n.parse::<usize>().ok()),
-        None => (rest, None),
-    };
-    let path = std::path::PathBuf::from(path.replace('/', "\\"));
+    let (path, line) = crate::paths::from_url(&target)?;
     let open_outside = |p: &std::path::Path| {
-        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+        crate::os::reveal(p, false);
     };
     let meta = std::fs::metadata(&path).ok()?;
     if meta.is_dir() || meta.len() > VIEWER_MAX_BYTES {
@@ -945,10 +935,10 @@ pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.small_button("Open").on_hover_text("Open with the default app").clicked() {
-                    let _ = std::process::Command::new("explorer.exe").arg(&v.path).spawn();
+                    crate::os::reveal(&v.path, false);
                 }
                 if ui.small_button("Show in folder").clicked() {
-                    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", v.path.display())).spawn();
+                    crate::os::reveal(&v.path, true);
                 }
                 ui.add(egui::Label::new(RichText::new(v.path.display().to_string()).small().color(dim())).truncate());
             });

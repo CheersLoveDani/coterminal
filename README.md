@@ -1,7 +1,7 @@
 <h1 align="center">Coterminal</h1>
 
 <p align="center">
-  <b>Run a whole team of Claude Code sessions side by side in one fast, native Windows app.</b><br>
+  <b>Run a whole team of Claude Code sessions side by side in one fast, native app for Windows and macOS.</b><br>
   Split, drag and resize panes. Pop tabs out into their own windows. See at a glance which Claude is working and which one is waiting on you.
 </p>
 
@@ -37,14 +37,14 @@ Coterminal puts every session on screen at once and tells you which ones need yo
 - **Drag a pane onto the tab strip** to move it to another tab, or onto empty strip space to give it a tab of its own. The running Claude moves with it.
 - **Drag a tab out of the strip** (or right-click → *Move to its own window*) to detach it into a separate window, ideal for a second monitor. Drag the window back onto the strip to dock it.
 - Panes can be dragged between windows. Window positions are remembered.
-- **Open in Coterminal** from Explorer's right-click menu, in the Windows 11 menu alongside Terminal (switch it on in Settings; needs Developer Mode, otherwise it appears under *Show more options*). If the app is already running, the folder opens as a new tab in that window.
+- **Open in Coterminal** from Explorer's right-click menu, in the Windows 11 menu alongside Terminal (switch it on in Settings; needs Developer Mode, otherwise it appears under *Show more options*). On macOS it is a Finder Quick Action: switch it on in Settings, then right-click a folder → *Quick Actions* → *Open in Coterminal*. If the app is already running, the folder opens as a new tab in that window.
 
 ### Always know who needs you
 
 - A **working** Claude has an orange line running round its pane border.
 - A Claude that **needs input** (a permission prompt or a question) pulses blue, and its tab is flagged.
 - A counter in the title bar shows how many panes are waiting. `Alt+A` jumps to the next one.
-- The taskbar icon flashes when something needs you while the app is in the background.
+- The taskbar icon flashes (on macOS, the Dock icon bounces) when something needs you while the app is in the background.
 
 ### Themes that change everything, not just colours
 
@@ -89,24 +89,43 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 
 **You need**
 
-- Windows 10 or 11
+- Windows 10 or 11, or macOS 11 or later (Apple Silicon or Intel)
 - [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) installed and signed in (`claude` on your `PATH`)
-- [Rust](https://rustup.rs) (stable) to build
 
-**Build and run**
+### macOS
 
-```powershell
+Download `Coterminal-<version>-macos-universal.dmg` from the [latest release](https://github.com/CheersLoveDani/coterminal/releases/latest), open it and drag **Coterminal** to **Applications**.
+
+The app is not signed with an Apple developer certificate, so macOS blocks it the first time you open it. Either:
+
+- open it once, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**; or
+- run `xattr -dr com.apple.quarantine /Applications/Coterminal.app` in Terminal.
+
+After that it opens normally.
+
+### Windows
+
+Download `coterminal.exe` from the [releases page](https://github.com/CheersLoveDani/coterminal/releases) and run it. `coterminal_shell.dll` is the optional Explorer menu handler; keep it beside the exe.
+
+### Build from source
+
+You need [Rust](https://rustup.rs) (stable).
+
+```sh
 git clone https://github.com/CheersLoveDani/coterminal.git
 cd coterminal
 cargo build --release --workspace
-.\target\release\coterminal.exe
 ```
 
-Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project`. New tabs and panes start Claude straight away. Turn that off in Settings if you would rather pick a recent conversation to resume first.
+Then run `.\target\release\coterminal.exe` on Windows or `target/release/coterminal` on macOS. To build the macOS app bundle and disk image, run `packaging/macos/build.sh`; they land in `dist/`.
+
+Click **+** to add a tab and pick a project folder, or start it on one directly: `coterminal.exe C:\path\to\project` (on macOS, `coterminal /path/to/project`). New tabs and panes start Claude straight away. Turn that off in Settings if you would rather pick a recent conversation to resume first.
 
 ## Keyboard shortcuts
 
 Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
+
+On macOS, read `Ctrl` as `Cmd` and `Alt` as `Option`. Two stay on `Ctrl`: `Ctrl+Tab` / `Ctrl+Shift+Tab` for tabs (the system owns `Cmd+Tab`) and `Ctrl+J` for a newline.
 
 | Shortcut | Action |
 |---|---|
@@ -127,7 +146,7 @@ Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
 
 ## Configuration
 
-Everything is saved to `%APPDATA%\coterminal\state.json` as you go. Set `COTERMINAL_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
+Everything is saved to `%APPDATA%\coterminal\state.json` as you go (on macOS, `~/Library/Application Support/coterminal/state.json`). Set `COTERMINAL_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
 
 Command-line flags:
 
@@ -160,11 +179,25 @@ The source is small enough to read in an afternoon:
 | `src/view.rs`, `src/feed.rs`, `src/footer.rs` | Transcript, activity feed and input box |
 | `src/session.rs` | Talking to the `claude` process |
 | `shell/`, `package/` | Explorer context-menu handler and the package manifest that registers it |
-| `src/dwrite.rs`, `src/fonts.rs` | DirectWrite text rendering and per-theme fonts |
+| `src/dwrite.rs`, `src/fonts.rs` | DirectWrite text rendering (Windows) and per-theme fonts |
+| `src/os.rs`, `src/finder.rs`, `src/shellenv.rs`, `src/paths.rs` | The parts that differ between Windows and macOS |
+| `packaging/` | macOS app bundle, disk image and release scripts |
 
 ## Status
 
-Windows only for now: text rendering and a few window behaviours use Win32 directly. The project is young and moves quickly, so expect rough edges and please [open an issue](https://github.com/CheersLoveDani/coterminal/issues) when you hit one.
+Windows and macOS. The macOS build keeps the app's own title bar and window buttons, and draws text with egui's rasterizer rather than DirectWrite, so text looks slightly different from Windows. The project is young and moves quickly, so expect rough edges and please [open an issue](https://github.com/CheersLoveDani/coterminal/issues) when you hit one.
+
+## Releasing
+
+Releases are built and published from a Mac:
+
+```sh
+packaging/macos/release.sh 0.2.0
+```
+
+The version must match `Cargo.toml` and the working tree must be clean. The script runs the tests, type-checks the Windows build (`packaging/check-windows.sh`), builds the universal disk image, tags `v<version>` and publishes a GitHub release with the image attached. Windows binaries are built on Windows with `cargo build --release --workspace` and added to the release with `gh release upload`.
+
+`packaging/check-windows.sh` needs a mingw-w64 toolchain for the C code in one dependency: unpack [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) to `~/.local/opt/llvm-mingw`, or install `mingw-w64` with Homebrew.
 
 ## Contributing
 

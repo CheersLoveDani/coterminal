@@ -272,6 +272,12 @@ impl Session {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
+        // Its own process group, so the tools it starts can be stopped along with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -282,7 +288,6 @@ impl Session {
             }
         };
 
-        #[cfg(windows)]
         close_with_app(&child);
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -882,8 +887,14 @@ impl Session {
         let ctx = self.ctx.clone();
         let cwd = self.cwd.clone();
         std::thread::spawn(move || {
+            #[cfg(windows)]
             let mut cmd = Command::new("pwsh");
+            #[cfg(windows)]
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command]).current_dir(&cwd);
+            #[cfg(unix)]
+            let mut cmd = Command::new(std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into()));
+            #[cfg(unix)]
+            cmd.args(["-lc", &command]).current_dir(&cwd).stdin(Stdio::null());
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -1039,6 +1050,8 @@ impl Session {
     pub fn kill(&mut self) {
         self.stdin = None;
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            stop_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1202,10 +1215,7 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                 let mut starts: Vec<usize> = Vec::new();
                 let bytes = head.as_bytes();
                 for i in 0..bytes.len() {
-                    let drive = i + 2 < bytes.len()
-                        && bytes[i].is_ascii_alphabetic()
-                        && bytes[i + 1] == b':'
-                        && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/');
+                    let drive = crate::paths::is_absolute_at(bytes, i);
                     let after_sep = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'`' | b'"' | b'\'' | b'(' | b'<' | b'[');
                     if drive || after_sep {
                         starts.push(i);
@@ -1217,7 +1227,7 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                     if candidate.is_empty() {
                         continue;
                     }
-                    let path = PathBuf::from(candidate);
+                    let path = crate::paths::expand_home(candidate);
                     let path = if path.is_absolute() { path } else { cwd.join(path) };
                     if path.is_file() {
                         if !out.contains(&path) {
@@ -1327,6 +1337,51 @@ fn close_with_app(child: &Child) {
     let Some(job) = *job else { return };
     unsafe {
         let _ = AssignProcessToJobObject(HANDLE(job as *mut std::ffi::c_void), HANDLE(child.as_raw_handle()));
+    }
+}
+
+/// Process groups of the running `claude` children.
+#[cfg(unix)]
+static GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Remember the child so it is stopped when the app goes away.
+#[cfg(unix)]
+fn close_with_app(child: &Child) {
+    if let Ok(mut groups) = GROUPS.lock() {
+        groups.push(child.id() as i32);
+    }
+}
+
+/// Stop one child and everything it started.
+#[cfg(unix)]
+fn stop_group(pid: u32) {
+    let pid = pid as i32;
+    let known = GROUPS.lock().map(|mut g| g.iter().position(|p| *p == pid).map(|i| g.swap_remove(i)).is_some()).unwrap_or(false);
+    if known {
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+    }
+}
+
+/// Stop every child that is still running. Safe to call from a signal handler: it never waits
+/// for the lock.
+#[cfg(unix)]
+pub fn kill_children() {
+    if let Ok(mut groups) = GROUPS.try_lock() {
+        for pid in groups.drain(..) {
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
+    }
+}
+
+/// Stop the children when the app is told to quit from outside (Ctrl+C in a terminal, logout).
+#[cfg(unix)]
+pub fn stop_children_on_signal() {
+    extern "C" fn on_signal(_: libc::c_int) {
+        kill_children();
+        unsafe { libc::_exit(0) };
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
 }
 

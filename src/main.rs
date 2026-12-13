@@ -1,8 +1,11 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+#[cfg(windows)]
 mod dwrite;
 mod feed;
+#[cfg(unix)]
+mod finder;
 mod fonts;
 mod footer;
 mod icons;
@@ -10,7 +13,10 @@ mod instance;
 mod keys;
 mod layout;
 mod os;
+mod paths;
 mod session;
+#[cfg(unix)]
+mod shellenv;
 mod theme;
 mod view;
 mod widgets;
@@ -25,6 +31,10 @@ fn main() -> eframe::Result {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    shellenv::adopt();
+    #[cfg(unix)]
+    session::stop_children_on_signal();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Coterminal")
@@ -49,7 +59,10 @@ fn main() -> eframe::Result {
 fn setup_style(ctx: &egui::Context) {
     fonts::install(ctx, fonts::Font::Cascadia);
     let native = std::env::var_os("COTERMINAL_EGUI_TEXT").is_none() && std::env::var_os("CLAUDE_GRID_EGUI_TEXT").is_none();
+    #[cfg(windows)]
     let rasterizer = if native { dwrite::rasterizer() } else { None };
+    #[cfg(not(windows))]
+    let rasterizer: Option<egui::epaint::text::GlyphRasterizer> = None.filter(|_| native);
 
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = Some(egui::Color32::from_rgb(0xcc, 0xcc, 0xcc));

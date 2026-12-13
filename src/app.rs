@@ -700,7 +700,7 @@ impl App {
         if chord == default {
             self.keys.remove(id);
         } else {
-            self.keys.insert(id.to_string(), chord.to_string());
+            self.keys.insert(id.to_string(), chord.stored());
         }
         self.binds = keys::resolve(&self.keys);
         self.dirty = true;
@@ -715,13 +715,13 @@ impl App {
         let prev = self.hit(ctx, Action::PrevTab);
         let next = self.hit(ctx, Action::NextTab);
         let mode = take_key(ctx, Key::Tab, |m| m.shift && !m.ctrl && !m.alt);
-        let verbose = take_key(ctx, Key::O, |m| m.ctrl && !m.shift && !m.alt);
+        let verbose = take_key(ctx, Key::O, |m| m.command && !m.shift && !m.alt);
         let model = take_key(ctx, Key::P, |m| m.alt && !m.ctrl);
         let page_next = take_key(ctx, Key::PageDown, |m| m.ctrl);
         let page_prev = take_key(ctx, Key::PageUp, |m| m.ctrl);
         let new_tab = self.hit(ctx, Action::NewTab);
         let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
-        let jump = digits.iter().position(|k| take_key(ctx, *k, |m| m.ctrl && !m.alt && !m.shift));
+        let jump = digits.iter().position(|k| take_key(ctx, *k, |m| m.command && !m.alt && !m.shift));
         let pane_next = self.hit(ctx, Action::PaneRight);
         let pane_prev = self.hit(ctx, Action::PaneLeft);
         let pane_down = self.hit(ctx, Action::PaneDown);
@@ -1266,8 +1266,8 @@ impl App {
                                 edit.cwd = dir;
                             }
                         }
-                        if ui.button("Open").on_hover_text("Open in Explorer").clicked() {
-                            let _ = std::process::Command::new("explorer.exe").arg(&edit.cwd).spawn();
+                        if ui.button("Open").on_hover_text(if cfg!(target_os = "macos") { "Open in Finder" } else { "Open in Explorer" }).clicked() {
+                            crate::os::reveal(&edit.cwd, false);
                         }
                     });
                     ui.end_row();
@@ -1432,11 +1432,11 @@ impl App {
                         let labels: Vec<String> = PRESETS.iter().map(|z| format!("{:.0}%", z * 100.0)).collect();
                         let mut target = widgets::segmented(ui, &labels, PRESETS.iter().position(|z| (self.zoom - z).abs() < 0.005)).map(|i| PRESETS[i]);
                         ui.add_space(6.0);
-                        if ui.button("−").on_hover_text("Smaller (Ctrl −)").clicked() {
+                        if ui.button("−").on_hover_text(crate::os::label("Smaller (Ctrl −)")).clicked() {
                             target = Some(self.zoom - 0.05);
                         }
                         ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).color(dim()));
-                        if ui.button("+").on_hover_text("Larger (Ctrl +)").clicked() {
+                        if ui.button("+").on_hover_text(crate::os::label("Larger (Ctrl +)")).clicked() {
                             target = Some(self.zoom + 0.05);
                         }
                         if let Some(z) = target {
@@ -1500,18 +1500,28 @@ impl App {
                         widgets::toggle(ui, &mut self.highlight_attention, "Highlight the pane and its tab");
                     });
                     widgets::row(ui, "In the background", |ui| {
-                        widgets::toggle(ui, &mut self.flash_taskbar, "Flash the taskbar");
+                        widgets::toggle(ui, &mut self.flash_taskbar, if cfg!(target_os = "macos") { "Bounce the Dock icon" } else { "Flash the taskbar" });
                     });
 
-                    widgets::section(ui, "Windows", "");
-                    widgets::row(ui, "Explorer menu", |ui| {
+                    let (section, row, toggle, note) = if cfg!(target_os = "macos") {
+                        ("Finder", "Finder menu", "\"Open in Coterminal\" when you right-click a folder", "Opening a folder adds a tab to this window. Look under Quick Actions in the right-click menu.")
+                    } else {
+                        (
+                            "Windows",
+                            "Explorer menu",
+                            "\"Open in Coterminal\" when you right-click a folder",
+                            "Opening a folder adds a tab to this window. Without Developer Mode it sits under \"Show more options\".",
+                        )
+                    };
+                    widgets::section(ui, section, "");
+                    widgets::row(ui, row, |ui| {
                         let mut on = *self.explorer_menu.get_or_insert_with(crate::instance::menu_registered);
-                        if widgets::toggle(ui, &mut on, "\"Open in Coterminal\" when you right-click a folder") {
+                        if widgets::toggle(ui, &mut on, toggle) {
                             self.explorer_menu = Some(if crate::instance::set_menu(on) { on } else { !on });
                         }
                     });
                     widgets::row(ui, "", |ui| {
-                        ui.label(RichText::new("Opening a folder adds a tab to this window. Without Developer Mode it sits under \"Show more options\".").small().color(dim()));
+                        ui.label(RichText::new(note).small().color(dim()));
                     });
 
                     widgets::section(ui, "Shortcuts", "Click a shortcut, then press the new keys. Escape cancels.");
@@ -1635,6 +1645,12 @@ impl App {
     /// Where the mouse is, in the same desktop coordinates egui reports window rects in.
     fn desktop_cursor(ctx: &egui::Context) -> Option<egui::Pos2> {
         let (x, y) = crate::os::cursor()?;
+        // macOS reports points; turn them into the pixels egui's window rects are scaled from.
+        #[cfg(target_os = "macos")]
+        let (x, y) = {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0);
+            (x * native, y * native)
+        };
         let scale = ctx.pixels_per_point();
         Some(pos2(x / scale, y / scale))
     }
@@ -2200,7 +2216,7 @@ impl App {
         ui.painter().text(
             area.center() + vec2(0.0, 14.0),
             Align2::CENTER_CENTER,
-            "pick a folder; its four panes run Claude there · Ctrl+T or + also add tabs",
+            crate::os::label("pick a folder; its four panes run Claude there · Ctrl+T or + also add tabs"),
             FontId::monospace(12.0),
             dim(),
         );
@@ -2945,15 +2961,28 @@ fn overlay_controls(
 }
 
 fn take_key(ctx: &egui::Context, key: Key, pred: impl Fn(Modifiers) -> bool) -> bool {
+    take_key_on(ctx, key, pred, cfg!(target_os = "macos"))
+}
+
+fn take_key_on(ctx: &egui::Context, key: Key, pred: impl Fn(Modifiers) -> bool, mac: bool) -> bool {
     ctx.input_mut(|i| {
+        let mut with_option = false;
         let before = i.events.len();
-        i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && pred(*modifiers)));
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && pred(*modifiers) => {
+                with_option |= modifiers.alt;
+                false
+            }
+            _ => true,
+        });
         let hit = i.events.len() != before;
         if hit {
             let name = key.name();
+            // On a Mac, Option with a key also types a character (π for Option+P).
+            let stray = mac && with_option;
             i.events.retain(|e| match e {
                 egui::Event::Key { key: k, pressed: false, .. } => *k != key,
-                egui::Event::Text(t) => !t.eq_ignore_ascii_case(name),
+                egui::Event::Text(t) => !stray && !t.eq_ignore_ascii_case(name),
                 _ => true,
             });
         }
@@ -3148,6 +3177,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.save_state(true);
+        #[cfg(unix)]
+        crate::session::kill_children();
     }
 }
 
@@ -3237,4 +3268,41 @@ fn instant_wheel(raw: &mut egui::RawInput) {
         }
     }
     raw.events = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn texts(ctx: &egui::Context) -> Vec<String> {
+        ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect())
+    }
+
+    #[test]
+    fn option_shortcut_on_a_mac_does_not_type_its_character() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events = vec![press(Key::P, Modifiers::ALT), egui::Event::Text("π".into())]);
+        assert!(take_key_on(&ctx, Key::P, |m| m.alt && !m.ctrl, true));
+        assert!(texts(&ctx).is_empty());
+    }
+
+    #[test]
+    fn typing_survives_when_the_shortcut_is_not_pressed() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events = vec![press(Key::P, Modifiers::NONE), egui::Event::Text("π".into())]);
+        assert!(!take_key_on(&ctx, Key::P, |m| m.alt && !m.ctrl, true));
+        assert_eq!(texts(&ctx), ["π"]);
+    }
+
+    #[test]
+    fn other_text_is_kept_off_the_mac() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events = vec![press(Key::P, Modifiers::ALT), egui::Event::Text("p".into()), egui::Event::Text("x".into())]);
+        assert!(take_key_on(&ctx, Key::P, |m| m.alt && !m.ctrl, false));
+        assert_eq!(texts(&ctx), ["x"]);
+    }
 }

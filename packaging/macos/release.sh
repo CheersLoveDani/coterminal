@@ -1,0 +1,35 @@
+#!/bin/bash
+# Test, build and publish a macOS release: packaging/macos/release.sh <version>
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+version=${1:?usage: release.sh <version>}
+in_cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+if [ "$version" != "$in_cargo" ]; then
+    echo "release: Cargo.toml is at $in_cargo, not $version" >&2
+    exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+    echo "release: commit or stash your changes first" >&2
+    exit 1
+fi
+if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+    echo "release: v$version is already tagged" >&2
+    exit 1
+fi
+
+cargo test
+packaging/check-windows.sh
+dmg=$(packaging/macos/build.sh | tail -1)
+
+notes=$(mktemp)
+trap 'rm -f "$notes"' EXIT
+if [ -f "packaging/notes/$version.md" ]; then
+    cp "packaging/notes/$version.md" "$notes"
+else
+    echo "Coterminal $version" > "$notes"
+fi
+
+git tag "v$version"
+git push origin "v$version"
+gh release create "v$version" "$dmg" --title "Coterminal $version" --notes-file "$notes"

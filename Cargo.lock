@@ -771,6 +771,7 @@ dependencies = [
  "egui_commonmark",
  "egui_extras",
  "image",
+ "libc",
  "rfd",
  "serde",
  "serde_json",

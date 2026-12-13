@@ -3,6 +3,7 @@
 //! Windows 11 only lists handlers that implement `IExplorerCommand` and belong to an app with a
 //! package identity. This DLL is that handler; `package/AppxManifest.xml` supplies the identity.
 //! It starts `coterminal.exe`, which sits beside it, on the folder that was clicked.
+#![cfg(windows)]
 #![allow(non_snake_case)]
 use std::ffi::c_void;
 use std::path::PathBuf;
