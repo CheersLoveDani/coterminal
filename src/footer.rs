@@ -232,7 +232,8 @@ fn move_cursor_to_end(ui: &Ui, input_id: egui::Id, text: &str) {
 
 pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
     let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
-    let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
+    let mut status_drawn = false;
+    let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id, &mut status_drawn);
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         if session.status == Status::Busy {
             session.interrupt();
@@ -248,7 +249,9 @@ pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
             rewind_into_box(ui, inp, session, input_id);
         }
     }
-    status_line(ui, session, inp);
+    if !status_drawn {
+        status_line(ui, session, inp);
+    }
     action
 }
 
@@ -352,7 +355,7 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                     if ui.small_button("stop").clicked() {
                         stop = Some(t.id.clone());
                     }
-                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", t.desc, crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", one_line(&t.desc, 200), crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).truncate());
                 });
             }
             let Some(id) = inp.task_sel.clone() else { return };
@@ -433,6 +436,7 @@ fn body(
     focused: bool,
     focus_request: &mut bool,
     input_id: egui::Id,
+    status_drawn: &mut bool,
 ) -> Option<FooterAction> {
     let mut action = None;
 
@@ -557,6 +561,9 @@ fn body(
             attachments.remove(k);
         }
     }
+
+    status_line(ui, session, inp);
+    *status_drawn = true;
 
     let bash_mode = inp.text.starts_with('!');
     let th = crate::theme::cur();
@@ -742,6 +749,15 @@ pub fn mouse_moved(ui: &Ui) -> bool {
     ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
 }
 
+fn one_line(text: &str, max: usize) -> String {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let mut out: String = first.chars().take(max).collect();
+    if out.len() < text.trim().len() {
+        out.push('…');
+    }
+    out
+}
+
 fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
     let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
     ui.horizontal(|ui| {
@@ -824,9 +840,9 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
             let secs = first.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
             let r = ui
-                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", first.desc, crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).sense(Sense::click()))
+                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", one_line(&first.desc, 60), crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).sense(Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| t.desc.as_str()).collect::<Vec<_>>().join("\n")));
+                .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| one_line(&t.desc, 200)).collect::<Vec<_>>().join("\n")));
             if r.clicked() {
                 inp.tasks_panel = !inp.tasks_panel;
             }
