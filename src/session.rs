@@ -348,6 +348,8 @@ impl Session {
         if self.status != Status::Exited {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(code)) = child.try_wait() {
+                    #[cfg(unix)]
+                    forget_group(child.id() as i32);
                     self.status = Status::Exited;
                     self.busy_since = None;
                     self.entries.push(Entry::Info(format!("Claude exited ({code})")));
@@ -1227,7 +1229,7 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                     if candidate.is_empty() {
                         continue;
                     }
-                    let path = crate::paths::expand_home(candidate);
+                    let path = if cfg!(unix) { crate::paths::expand_home(candidate) } else { PathBuf::from(candidate) };
                     let path = if path.is_absolute() { path } else { cwd.join(path) };
                     if path.is_file() {
                         if !out.contains(&path) {
@@ -1347,23 +1349,36 @@ static GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 /// Remember the child so it is stopped when the app goes away.
 #[cfg(unix)]
 fn close_with_app(child: &Child) {
+    remember_group(child.id() as i32);
+}
+
+#[cfg(unix)]
+fn remember_group(pid: i32) {
     if let Ok(mut groups) = GROUPS.lock() {
-        groups.push(child.id() as i32);
+        groups.push(pid);
     }
+}
+
+/// Take a child off the list, once it has gone or is about to be stopped. Its id can be given
+/// to an unrelated process afterwards, so it must never be signalled again. Returns whether it
+/// was listed.
+#[cfg(unix)]
+fn forget_group(pid: i32) -> bool {
+    GROUPS.lock().map(|mut g| g.iter().position(|p| *p == pid).map(|i| g.swap_remove(i)).is_some()).unwrap_or(false)
 }
 
 /// Stop one child and everything it started.
 #[cfg(unix)]
 fn stop_group(pid: u32) {
     let pid = pid as i32;
-    let known = GROUPS.lock().map(|mut g| g.iter().position(|p| *p == pid).map(|i| g.swap_remove(i)).is_some()).unwrap_or(false);
-    if known {
+    if forget_group(pid) {
         unsafe { libc::kill(-pid, libc::SIGTERM) };
     }
 }
 
-/// Stop every child that is still running. Safe to call from a signal handler: it never waits
-/// for the lock.
+/// Stop every child that is still running. Never waits for the lock, so it can be called from
+/// a signal handler; if the list is in use at that moment the children are left to notice
+/// their closed input instead.
 #[cfg(unix)]
 pub fn kill_children() {
     if let Ok(mut groups) = GROUPS.try_lock() {
@@ -1433,6 +1448,15 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_reaped_child_is_no_longer_a_group_to_stop() {
+        let pid = 2_000_000_001u32 as i32;
+        super::remember_group(pid);
+        assert!(super::forget_group(pid));
+        assert!(!super::forget_group(pid), "still listed after it was forgotten");
+    }
+
     #[test]
     #[ignore]
     fn list_tsic_sessions() {

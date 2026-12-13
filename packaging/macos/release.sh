@@ -30,6 +30,9 @@ else
     echo "Coterminal $version" > "$notes"
 fi
 
+# This is a fork, so say which repository: gh would otherwise pick the one it was forked from.
+repo=$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')
+git push origin HEAD
 git tag "v$version"
 git push origin "v$version"
-gh release create "v$version" "$dmg" --title "Coterminal $version" --notes-file "$notes"
+gh release create "v$version" "$dmg" --repo "$repo" --verify-tag --title "Coterminal $version" --notes-file "$notes"

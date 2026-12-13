@@ -125,7 +125,7 @@ Click **+** to add a tab and pick a project folder, or start it on one directly:
 
 Shortcuts marked ✎ can be rebound in **Settings → Shortcuts**.
 
-On macOS, read `Ctrl` as `Cmd` and `Alt` as `Option`. Two stay on `Ctrl`: `Ctrl+Tab` / `Ctrl+Shift+Tab` for tabs (the system owns `Cmd+Tab`) and `Ctrl+J` for a newline.
+On macOS, read `Ctrl` as `Cmd` and `Alt` as `Option`. A few stay on `Ctrl`: `Ctrl+Tab` / `Ctrl+Shift+Tab` and `Ctrl+PgDn` / `Ctrl+PgUp` for tabs (the system owns `Cmd+Tab`), and `Ctrl+J` for a newline.
 
 | Shortcut | Action |
 |---|---|

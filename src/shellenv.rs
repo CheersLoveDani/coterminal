@@ -36,42 +36,56 @@ fn fallback_path(current: Option<OsString>, home: &std::path::Path) -> OsString 
     path
 }
 
+/// Run `cmd` and return what it printed, or `None` if it has not finished by `timeout`.
+/// Only the command itself is waited for: something it leaves running in the background may
+/// keep the pipe open for ever.
+fn capture(mut cmd: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let group = -(child.id() as i32);
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let finished = loop {
+        out.extend(rx.try_iter().flatten());
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => break false,
+        }
+    };
+    if finished {
+        // What it wrote just before leaving may still be on its way through the pipe.
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+            out.extend(chunk);
+        }
+    }
+    // Whatever is left of it, started for this question only, goes too.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    let _ = child.wait();
+    finished.then_some(out)
+}
+
 /// What the login shell's environment looks like, or `None` if it did not answer in time.
 #[cfg(target_os = "macos")]
 fn ask_shell() -> Option<Vec<(OsString, OsString)>> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
     let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    let mut child = Command::new(shell)
-        .args(["-lic", "printf '__COTERMINAL_ENV__\\0'; /usr/bin/env -0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let vars = parse(&reader.join().ok()?);
+    let mut cmd = std::process::Command::new(shell);
+    cmd.args(["-lic", "printf '__COTERMINAL_ENV__\\0'; /usr/bin/env -0"]);
+    let vars = parse(&capture(cmd, std::time::Duration::from_secs(5))?);
     (!vars.is_empty()).then_some(vars)
 }
 
@@ -141,6 +155,25 @@ mod tests {
         }
         assert!(adoptable("PATH".as_ref()));
         assert!(adoptable("ANTHROPIC_API_KEY".as_ref()));
+    }
+
+    #[test]
+    fn output_is_returned_even_if_something_keeps_the_pipe_open() {
+        // A start-up file that leaves a background process running must not hold the app up.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & printf hi"]);
+        let started = std::time::Instant::now();
+        assert_eq!(capture(cmd, std::time::Duration::from_secs(3)), Some(b"hi".to_vec()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "waited for the background process");
+    }
+
+    #[test]
+    fn a_shell_that_never_finishes_is_given_up_on() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "printf partial; sleep 30"]);
+        let started = std::time::Instant::now();
+        assert_eq!(capture(cmd, std::time::Duration::from_millis(300)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

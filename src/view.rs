@@ -584,7 +584,7 @@ fn tool_ui(
             match file.filter(|_| ui.input(|i| i.modifiers.command)) {
                 Some(path) => {
                     let line = input.get("offset").and_then(Value::as_u64).unwrap_or(1);
-                    request_open_file(ui.ctx(), &format!("file:///{}#L{line}", path.replace('\\', "/")));
+                    request_open_file(ui.ctx(), &crate::paths::to_url(Path::new(&path), Some(&line.to_string())));
                 }
                 None => {
                     ui.data_mut(|d| d.insert_temp(open_id, !open));

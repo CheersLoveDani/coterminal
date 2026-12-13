@@ -301,6 +301,12 @@ fn installed_in(services: &Path, exe: &Path) -> bool {
     std::fs::read_to_string(services.join(BUNDLE).join("Contents/document.wflow")).is_ok_and(|found| found == workflow(exe))
 }
 
+/// Will the app still be at `exe` later? Not when macOS is running it from a disk image or
+/// from the random read-only place it puts a freshly downloaded app.
+fn lasting(exe: &Path) -> bool {
+    !exe.starts_with("/Volumes") && !exe.components().any(|c| c.as_os_str() == "AppTranslocation")
+}
+
 fn services() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join("Library/Services"))
 }
@@ -318,7 +324,7 @@ pub fn installed() -> bool {
 /// Add or remove the Finder entry. Returns whether it worked.
 pub fn set(on: bool) -> bool {
     let (Some(dir), Ok(exe)) = (services(), std::env::current_exe()) else { return false };
-    let ok = if on { install_in(&dir, &exe) } else { remove_in(&dir) };
+    let ok = if on { lasting(&exe) && install_in(&dir, &exe) } else { remove_in(&dir) };
     refresh();
     ok
 }
@@ -364,6 +370,15 @@ mod tests {
         assert!(install_in(&services, Path::new("/old/coterminal")));
         assert!(!installed_in(&services, Path::new("/new/coterminal")));
         std::fs::remove_dir_all(services).unwrap();
+    }
+
+    #[test]
+    fn an_app_run_from_a_disk_image_is_not_registered() {
+        // macOS runs a quarantined app from a random read-only path that is gone after it quits.
+        assert!(!lasting(Path::new("/private/var/folders/9l/x/T/AppTranslocation/1B2C/d/Coterminal.app/Contents/MacOS/coterminal")));
+        assert!(!lasting(Path::new("/Volumes/Coterminal/Coterminal.app/Contents/MacOS/coterminal")));
+        assert!(lasting(Path::new("/Applications/Coterminal.app/Contents/MacOS/coterminal")));
+        assert!(lasting(Path::new("/Users/x/dev/coterminal/target/release/coterminal")));
     }
 
     #[test]
