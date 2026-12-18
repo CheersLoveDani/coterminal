@@ -194,7 +194,7 @@ The source is small enough to read in an afternoon:
 | `shell/`, `package/` | Explorer context-menu handler and the package manifest that registers it |
 | `src/dwrite.rs`, `src/fonts.rs` | DirectWrite text rendering (Windows) and per-theme fonts |
 | `src/os.rs`, `src/finder.rs`, `src/shellenv.rs`, `src/paths.rs` | The parts that differ between Windows and macOS |
-| `packaging/` | macOS app bundle, disk image and release scripts |
+| `packaging/` | Release script, macOS app bundle and disk image |
 
 ## Status
 
@@ -204,15 +204,13 @@ Windows and macOS. The macOS build keeps the app's own title bar and window butt
 
 A release is a tag `v<version>` matching `version` in `Cargo.toml`. Release notes come from `packaging/notes/<version>.md` when that file exists.
 
-**Windows** is built by GitHub Actions. Pushing the tag runs `.github/workflows/release.yml`, which builds `coterminal.exe` and `coterminal_shell.dll`, attaches them to the release (creating it if it is not there yet) and posts to Discord if the repository has a `DISCORD_WEBHOOK_URL` secret. The Windows app updates itself from those two files, by those names.
-
-**macOS** is built on a Mac:
+Releases are built on your own machine, not by GitHub Actions:
 
 ```sh
-packaging/macos/release.sh 0.2.0
+packaging/release.sh 0.4.0
 ```
 
-The version must match `Cargo.toml` and the working tree must be clean. The script runs the tests, type-checks the Windows build (`packaging/check-windows.sh`), builds the universal disk image, tags `v<version>` and attaches the image to the GitHub release. Pushing the tag from here also starts the Windows build above; whichever side gets there first creates the release and the other adds its files to it.
+Run it from Git Bash on Windows, or on a Mac. The version must match `Cargo.toml` and the working tree must be clean. The script runs the tests and builds, then pushes the branch, tags `v<version>` and attaches the files to the GitHub release: `coterminal.exe` and `coterminal_shell.dll` on Windows (the app updates itself from those two files, by those names), the universal disk image on macOS (after type-checking the Windows build with `packaging/check-windows.sh`). Run it on both to put both in one release: the first run creates it and the second adds its files. It needs the GitHub CLI signed in, and announces the release on Discord when `DISCORD_WEBHOOK_URL` is set in the environment.
 
 `packaging/check-windows.sh` needs a mingw-w64 toolchain for the C code in one dependency: unpack [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) to `~/.local/opt/llvm-mingw`, or install `mingw-w64` with Homebrew.
 
