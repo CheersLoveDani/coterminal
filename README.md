@@ -41,6 +41,11 @@ Coterminal puts every session on screen at once and tells you which ones need yo
 
 ### Always know who needs you
 
+- The **home tab** (the house at the far left, or `Alt+H`) lists every Claude in every tab: the ones that need input first, then finished, working and ready, with what each is doing. Click one to go to it, or use the arrow keys and Enter.
+  - **Answer without opening it**: pick an option, allow or deny a command, or write a reply (`R`).
+  - Each card shows how full its context is, the branch, files and lines changed, and the branch's pull request (through the GitHub CLI, if you have it).
+  - **Start a new Claude** in any tab (`N`), reopen a recent conversation from any project, and see how much of your plan's limits is used.
+  - Pin (`P`), filter (`/`), and group by status or by project.
 - A **working** Claude has an orange line running round its pane border.
 - A Claude that **needs input** (a permission prompt or a question) pulses blue, and its tab is flagged.
 - A counter in the title bar shows how many panes are waiting. `Alt+A` jumps to the next one.
@@ -84,6 +89,7 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 - Click a file path in a reply to open it in the built-in viewer at that line.
 - `/rewind` to any earlier prompt, `/btw` for side questions, `/tasks` for background tasks, `/mcp` to manage servers, `/model`, `/color`.
 - Sessions are remembered. Reopen the app and pick up a conversation from each pane's *Recent* list.
+- If the app crashes, it starts itself again (on Windows) with the same conversations open, and a *Continue interrupted* button for any that were mid-turn. After repeated crashes it stops trying and says where the log is. On macOS the conversations reopen the next time you start it.
 
 ## Getting started
 
@@ -140,6 +146,7 @@ On macOS, read `Ctrl` as `Cmd` and `Alt` as `Option`. A few stay on `Ctrl`: `Ctr
 | `Shift+Alt+Z` ✎ | Maximise / restore the focused pane |
 | `Alt+A` ✎ | Jump to the next pane that needs input |
 | `Alt+←` `→` `↑` `↓` ✎ | Move focus between panes |
+| `Alt+H` ✎ | Home, and back |
 | `Ctrl+T` ✎ | New tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` ✎ | Next / previous tab |
 | `Ctrl+1` … `Ctrl+9` | Go to tab |
@@ -152,7 +159,7 @@ On macOS, read `Ctrl` as `Cmd` and `Alt` as `Option`. A few stay on `Ctrl`: `Ctr
 
 ## Configuration
 
-Everything is saved to `%APPDATA%\coterminal\state.json` as you go (on macOS, `~/Library/Application Support/coterminal/state.json`). Set `COTERMINAL_CONFIG` to use a different file, which is handy for keeping separate work and personal setups.
+Everything is saved to `%APPDATA%\coterminal\state.json` as you go (on macOS, `~/Library/Application Support/coterminal/state.json`). Set `COTERMINAL_CONFIG` to use a different file, which is handy for keeping separate work and personal setups. Crashes are logged beside it in `state.crash.log`.
 
 Command-line flags:
 

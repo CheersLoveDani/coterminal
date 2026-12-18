@@ -33,6 +33,8 @@ pub struct InputState {
     pub text: String,
     pub history: Vec<String>,
     pub hist_pos: Option<usize>,
+    /// What was being typed before Up went back through history, given back by Down.
+    pub draft: String,
     pub popup_sel: usize,
     pub popup_dismissed_for: Option<String>,
     pub verbose: bool,
@@ -212,6 +214,8 @@ fn list_files(cwd: &Path) -> Vec<String> {
     out
 }
 
+pub const DENIED: &str = "The user doesn't want to proceed with this tool use. STOP what you are doing and wait for the user to tell you how to proceed.";
+
 pub struct FooterCtx<'a> {
     pub inp: &'a mut InputState,
     pub attachments: &'a mut Vec<(Img, &'static str)>,
@@ -234,6 +238,58 @@ fn move_cursor_to_end(ui: &Ui, input_id: egui::Id, text: &str) {
     let end = egui::text::CCursor::new(text.chars().count());
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
     state.store(ui.ctx(), input_id);
+}
+
+/// Where the footer goes in a pane, given how tall it last was: the height left for the
+/// conversation, and the footer's rect. The rect is as tall as the footer may get, so it can
+/// reach below the pane until the new height is known.
+pub fn place(inner: egui::Rect, last_h: f32) -> (f32, egui::Rect) {
+    let h = inner.height();
+    // Keep a little of the conversation in view, unless the pane is too small for that.
+    let most = (h - 46.0).max(h.min(120.0));
+    let footer_h = last_h.min(most);
+    let top = inner.bottom() - footer_h;
+    ((h - footer_h - 6.0).max(0.0), egui::Rect::from_min_size(egui::pos2(inner.left(), top), vec2(inner.width(), most)))
+}
+
+/// Lay something out in the footer's width. Whatever is too wide is cut off: egui would otherwise
+/// widen the whole footer to fit it, and the input would run past the edge of the pane.
+fn boxed<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let room = egui::Rect::from_min_max(ui.cursor().min, ui.max_rect().max.max(ui.cursor().min));
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+    let mut clip = ui.clip_rect();
+    clip.min.x = clip.min.x.max(room.left() - 3.0);
+    clip.max.x = clip.max.x.min(room.right() + 3.0);
+    child.set_clip_rect(clip);
+    let out = add(&mut child);
+    let used = child.min_rect().height();
+    ui.allocate_rect(egui::Rect::from_min_size(room.min, vec2(room.width(), used)), Sense::hover());
+    out
+}
+
+/// `boxed`, scrolling once it is taller than `max_h` so that what is below it stays in the pane.
+fn scrolled<R>(ui: &mut Ui, salt: &str, max_h: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    boxed(ui, salt, |ui| {
+        let max_h = max_h.max(16.0);
+        egui::ScrollArea::vertical().id_salt(salt).max_height(max_h).min_scrolled_height(max_h).auto_shrink([false, true]).show(ui, add).inner
+    })
+}
+
+/// Scroll to the selected row when the arrow keys move to it.
+fn follow_keys(ui: &Ui, rect: egui::Rect) {
+    if ui.input(|i| i.key_down(Key::ArrowUp) || i.key_down(Key::ArrowDown)) {
+        ui.scroll_to_rect(rect, None);
+    }
+}
+
+/// A height known only once it has been drawn, remembered for laying out what is above it.
+fn remember_height(ui: &Ui, id: egui::Id, h: f32) {
+    let was: Option<f32> = ui.data(|d| d.get_temp(id));
+    if was.is_none_or(|w| (w - h).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, h));
+        ui.ctx().request_discard("footer part changed height");
+        ui.ctx().request_repaint();
+    }
 }
 
 pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
@@ -304,6 +360,7 @@ fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input
                         sel = k;
                     }
                     if k == sel {
+                        follow_keys(ui, rect);
                         ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                     }
                     if resp.clicked() {
@@ -445,32 +502,46 @@ fn body(
     status_drawn: &mut bool,
 ) -> Option<FooterAction> {
     let mut action = None;
+    let max_h = ui.max_rect().height();
+    // These stand in for the input, with only the status line below them.
+    let card_h = max_h - 26.0;
 
     if !session.pending.is_empty() {
-        permission_card(ui, inp, session, md, focused);
+        scrolled(ui, "permission", card_h, |ui| permission_card(ui, inp, session, md, focused));
         return None;
     }
 
     if inp.model_picker {
-        model_picker(ui, inp, session);
+        scrolled(ui, "models", card_h, |ui| model_picker(ui, inp, session));
         return None;
     }
     if inp.resume_list.is_some() {
-        return resume_picker(ui, inp, session.session_id.as_deref());
+        return scrolled(ui, "resume", card_h, |ui| resume_picker(ui, inp, session.session_id.as_deref()));
     }
     if inp.rewind_picker {
-        rewind_picker(ui, inp, session, input_id);
+        scrolled(ui, "rewind", card_h, |ui| rewind_picker(ui, inp, session, input_id));
         return None;
     }
-    if inp.tasks_panel {
-        tasks_panel(ui, inp, session);
+    // What is below the panels, and below the suggestions: the input comes first, they get the rest.
+    let (tail_id, rest_id) = (input_id.with("tail_h"), input_id.with("rest_h"));
+    let last = |id: egui::Id| ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(60.0);
+    let (tail_h, rest_h) = (last(tail_id), last(rest_id));
+    let panels = inp.tasks_panel || inp.help || !session.side.is_empty();
+    let panels_h = max_h - tail_h - 4.0;
+    if panels && panels_h >= 24.0 {
+        scrolled(ui, "panels", panels_h, |ui| {
+            if inp.tasks_panel {
+                tasks_panel(ui, inp, session);
+            }
+            if !session.side.is_empty() {
+                side_cards(ui, session, md);
+            }
+            if inp.help {
+                help_panel(ui);
+            }
+        });
     }
-    if !session.side.is_empty() {
-        side_cards(ui, session, md);
-    }
-    if inp.help {
-        help_panel(ui);
-    }
+    let tail_top = ui.cursor().top();
 
     let has_focus = ui.memory(|m| m.has_focus(input_id));
     let sugg = if has_focus && inp.popup_dismissed_for.as_deref() != Some(inp.text.as_str()) {
@@ -514,6 +585,9 @@ fn body(
                 let up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
                 let down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
                 if up && !inp.history.is_empty() {
+                    if inp.hist_pos.is_none() {
+                        inp.draft = std::mem::take(&mut inp.text);
+                    }
                     let pos = inp.hist_pos.map(|p| p.saturating_sub(1)).unwrap_or(inp.history.len() - 1);
                     inp.hist_pos = Some(pos);
                     inp.text = inp.history[pos].clone();
@@ -525,7 +599,7 @@ fn body(
                             inp.text = inp.history[p + 1].clone();
                         } else {
                             inp.hist_pos = None;
-                            inp.text.clear();
+                            inp.text = std::mem::take(&mut inp.draft);
                         }
                     }
                 }
@@ -534,11 +608,13 @@ fn body(
                 inp.text.push('\n');
             }
             submit = i.consume_key(Modifiers::NONE, Key::Enter);
+            // With nothing to complete, Tab does nothing rather than type a tab.
+            i.consume_key(Modifiers::NONE, Key::Tab);
         });
     }
 
     if !sugg.is_empty() {
-        if let Some((k, clicked)) = suggestion_popup(ui, &sugg, inp.popup_sel) {
+        if let Some((k, clicked)) = scrolled(ui, "suggestions", max_h - rest_h - 4.0, |ui| suggestion_popup(ui, &sugg, inp.popup_sel)) {
             inp.popup_sel = k;
             if clicked {
                 replace_last_token(&mut inp.text, &sugg[k].completion());
@@ -547,9 +623,10 @@ fn body(
         }
     }
 
+    let rest_top = ui.cursor().top();
     if !attachments.is_empty() {
         let mut remove = None;
-        ui.horizontal(|ui| {
+        scrolled(ui, "attachments", (max_h * 0.35).min(140.0), |ui| ui.horizontal_wrapped(|ui| {
             for (k, (img, _)) in attachments.iter().enumerate() {
                 let r = ui.add(
                     egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
@@ -562,7 +639,7 @@ fn body(
                     remove = Some(k);
                 }
             }
-        });
+        }));
         if let Some(k) = remove {
             attachments.remove(k);
         }
@@ -589,6 +666,8 @@ fn body(
         .hint_text(hint)
         .desired_rows(1)
         .desired_width(f32::INFINITY)
+        // Otherwise Tab also moves on to the next button, and Enter then presses that.
+        .lock_focus(true)
         .text_color(if bash_mode { bash() } else { gray(0xe8) })
         .frame(
             Frame::new()
@@ -598,9 +677,14 @@ fn body(
                 .corner_radius(th.input_radius),
         )
         .font(egui::TextStyle::Monospace);
-    egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(180.0).show(ui, |ui| {
-        ui.add(edit);
+    let left = max_h - (ui.cursor().top() - rest_top);
+    let input_h = if panels { left.min(max_h * 0.5) } else { left }.clamp(36.0, 180.0);
+    boxed(ui, "input", |ui| {
+        egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(input_h).min_scrolled_height(input_h).show(ui, |ui| ui.add(edit));
     });
+    let bottom = ui.min_rect().bottom();
+    remember_height(ui, rest_id, bottom - rest_top);
+    remember_height(ui, tail_id, bottom - tail_top);
     if focused && *focus_request {
         ui.memory_mut(|m| m.request_focus(input_id));
         *focus_request = false;
@@ -741,6 +825,9 @@ fn suggestion_popup(ui: &mut Ui, sugg: &[Suggestion], sel: usize) -> Option<(usi
                 Suggestion::Arg { value, description } => format!("{value}   {description}"),
             };
             let r = ui.add(egui::Label::new(RichText::new(line).monospace().small().color(color)).truncate().sense(Sense::click()));
+            if active {
+                follow_keys(ui, r.rect);
+            }
             if r.clicked() {
                 out = Some((k, true));
             } else if r.hovered() && mouse_moved(ui) && !active {
@@ -766,12 +853,18 @@ fn one_line(text: &str, max: usize) -> String {
 
 fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
     let mode = mode_label(&session.permission_mode).filter(|_| session.permission_mode != "bypassPermissions");
-    ui.horizontal(|ui| {
+    // Each part is cut short with "…" when the pane is too narrow for it, or left out.
+    let note = |ui: &mut Ui, text: RichText| {
+        if ui.available_width() > 24.0 {
+            ui.add(egui::Label::new(text).truncate());
+        }
+    };
+    boxed(ui, "status", |ui| ui.horizontal(|ui| {
         let right = ui.max_rect().right();
         let top = ui.cursor().top();
         let left = ui.cursor().left();
         if session.loading_history {
-            ui.label(RichText::new("loading conversation…").small().color(dim()));
+            note(ui, RichText::new("loading conversation…").small().color(dim()));
         }
         match session.status {
             Status::Busy => {
@@ -818,35 +911,43 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
                     let k = h.finish() as usize % VERBS.len();
                     format!("{}…", VERBS[k])
                 };
-                ui.label(RichText::new(format!("{glyph} {verb}")).color(accent()));
+                note(ui, RichText::new(format!("{glyph} {verb}")).color(accent()));
                 let queued = session.queued_count();
                 if queued > 0 {
-                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(dim()));
+                    note(ui, RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(dim()));
                     let s = if queued == 1 { "" } else { "s" };
-                    ui.label(RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(accent()));
+                    note(ui, RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(accent()));
                 } else {
-                    ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(dim()));
+                    note(ui, RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(dim()));
                 }
             }
             Status::Starting => {
-                ui.label(RichText::new("starting…").small().color(dim()));
+                note(ui, RichText::new("starting…").small().color(dim()));
             }
             Status::Exited => {
-                ui.label(RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(red()));
+                note(ui, RichText::new("Claude stopped · Enter restarts it (resumes if it can) · /clear for a fresh one").small().color(red()));
             }
             Status::Idle => {}
         }
         if session.status != Status::Busy {
             if let Some((_, hook)) = session.hooks.last() {
-                ui.label(RichText::new(format!("running {hook} hook…")).small().color(dim()));
+                note(ui, RichText::new(format!("running {hook} hook…")).small().color(dim()));
             }
         }
-        if !session.background.is_empty() {
+        // Leave room after it for the mode, which matters more.
+        let mode_w = mode.map_or(0.0, |(label, _)| ui.painter().layout_no_wrap(label.to_string(), egui::TextStyle::Small.resolve(ui.style()), dim()).size().x + 12.0);
+        let task_w = ui.available_width() - mode_w;
+        if !session.background.is_empty() && task_w > 24.0 {
             let first = &session.background[0];
             let secs = first.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
+            let label = egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", one_line(&first.desc, 60), crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info));
             let r = ui
-                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", one_line(&first.desc, 60), crate::view::fmt_secs(secs))).small().color(crate::theme::cur().info)).sense(Sense::click()))
+                .scope(|ui| {
+                    ui.set_max_width(task_w);
+                    ui.add(label.truncate().sense(Sense::click()))
+                })
+                .inner
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| one_line(&t.desc, 200)).collect::<Vec<_>>().join("\n")));
             if r.clicked() {
@@ -855,11 +956,11 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         if let Some((label, color)) = mode {
-            ui.label(RichText::new(label).small().color(color));
-            ui.label(RichText::new("(shift+tab to cycle)").small().color(dim()));
+            note(ui, RichText::new(label).small().color(color));
+            note(ui, RichText::new("(shift+tab to cycle)").small().color(dim()));
         }
         if inp.verbose {
-            ui.label(RichText::new(crate::os::label("verbose (ctrl+o)")).small().color(dim()));
+            note(ui, RichText::new(crate::os::label("verbose (ctrl+o)")).small().color(dim()));
         }
         let used = ui.min_rect().right().max(left);
         let path = session.cwd.display().to_string();
@@ -871,7 +972,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
         let path_rect = egui::Rect::from_min_size(egui::pos2(right - w, top + 2.0), vec2(w, 14.0));
         ui.painter().galley(path_rect.min, galley, dim());
         ui.interact(path_rect, ui.scope_id().with("cwd"), Sense::hover()).on_hover_text(&path);
-    });
+    }));
 }
 
 fn help_panel(ui: &mut Ui) {
@@ -888,6 +989,7 @@ fn help_panel(ui: &mut Ui) {
         ("Ctrl+Tab / Ctrl+Shift+Tab", "next / previous tab"),
         ("Ctrl+PgDn / Ctrl+PgUp", "next / previous tab"),
         ("Ctrl+1…8, Ctrl+9", "go to tab, last tab"),
+        ("Alt+H", "home: every session at a glance"),
         ("Ctrl+T", "new tab"),
         ("Alt+→ / Alt+←", "next / previous pane"),
         ("Alt+↑ / Alt+↓", "pane above / below"),
@@ -958,6 +1060,7 @@ fn model_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
                     sel = k;
                 }
                 if k == sel {
+                    follow_keys(ui, rect);
                     ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                 }
                 let check = if is_current { "✔" } else { " " };
@@ -996,7 +1099,7 @@ pub fn open_resume_picker(inp: &mut InputState, cwd: &Path, ctx: &egui::Context)
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let list = list_sessions(&cwd, 80);
-        *slot.lock().unwrap() = Some(list);
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
         ctx.request_repaint();
     });
 }
@@ -1013,7 +1116,7 @@ pub fn ago(t: std::time::SystemTime) -> String {
 
 pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -> Option<FooterAction> {
     let slot = inp.resume_list.clone()?;
-    let guard = slot.lock().unwrap();
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     let Some(all) = guard.as_ref() else {
         drop(guard);
         Frame::new().fill(gray(0x18)).inner_margin(Margin::same(8)).corner_radius(4).show(ui, |ui| {
@@ -1079,6 +1182,7 @@ pub fn resume_picker(ui: &mut Ui, inp: &mut InputState, current: Option<&str>) -
                     sel = k;
                 }
                 if k == sel {
+                    follow_keys(ui, rect);
                     ui.painter().rect_filled(rect, 3, crate::theme::cur().selection);
                 }
                 let is_current = Some(s.id.as_str()) == current;
@@ -1121,6 +1225,9 @@ fn option_row(ui: &mut Ui, n: usize, selected: bool, label: &str, desc: &str) ->
     let arrow = if selected { "❯" } else { " " };
     let color = if selected { crate::theme::cur().key } else { gray(0xcc) };
     let r = ui.add(egui::Label::new(RichText::new(format!("{arrow} {n}. {label}")).monospace().color(color)).sense(Sense::click()));
+    if selected {
+        follow_keys(ui, r.rect);
+    }
     if r.hovered() && mouse_moved(ui) && !selected {
         ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with("card_hover"), n - 1));
     }
@@ -1249,7 +1356,7 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     let Some(choice) = commit else { return };
     if choice == deny_idx {
         let msg = if inp.card_text.trim().is_empty() {
-            "The user doesn't want to proceed with this tool use. STOP what you are doing and wait for the user to tell you how to proceed.".to_string()
+            DENIED.to_string()
         } else {
             format!("The user doesn't want to proceed with this tool use. They said: {}", inp.card_text.trim())
         };
@@ -1448,4 +1555,110 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
     session.answer_permission(true, Some(input), false, "");
     inp.q_answers.clear();
     inp.card_sel = 0;
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn tab_then_enter_sends_the_suggestion() {
+        let ctx = egui::Context::default();
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        session.status = Status::Idle;
+        session.suggestion = Some("run the tests".into());
+        let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
+        let (mut focus, mut pressed, mut closed) = (true, Vec::new(), false);
+        for key in [None, None, Some(Key::Tab), None, Some(Key::Enter), None] {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 500.0))), ..Default::default() };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let action = footer(ui, FooterCtx { inp: &mut inp, attachments: &mut attachments, session: &mut session, md: &mut md, focused: true, focus_request: &mut focus, input_id: egui::Id::unique("input") });
+                assert!(action.is_none());
+                // Stands in for the pane's close button.
+                closed |= ui.button("close").clicked();
+            });
+            out.textures_delta.clear();
+            pressed.push(inp.text.clone());
+        }
+        assert!(!closed, "Enter went to the next button");
+        assert_eq!(pressed[3], "run the tests");
+        assert_eq!(inp.text, "");
+        assert_eq!((session.sends, inp.history.last().map(String::as_str)), (1, Some("run the tests")), "it was sent");
+    }
+    /// Up to look back through history, then Down, gives back what was being typed.
+    #[test]
+    fn down_brings_back_what_was_being_typed() {
+        let ctx = egui::Context::default();
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        session.status = Status::Idle;
+        let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
+        inp.history = vec!["first".into(), "second".into()];
+        inp.text = "a long message I have not sent yet".into();
+        let mut focus = true;
+        let mut seen = Vec::new();
+        for key in [None, Some(Key::ArrowUp), Some(Key::ArrowUp), Some(Key::ArrowDown), Some(Key::ArrowDown)] {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 500.0))), ..Default::default() };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                footer(ui, FooterCtx { inp: &mut inp, attachments: &mut attachments, session: &mut session, md: &mut md, focused: true, focus_request: &mut focus, input_id: egui::Id::unique("input") });
+            });
+            out.textures_delta.clear();
+            seen.push(inp.text.clone());
+        }
+        assert_eq!(seen[1..], ["second", "first", "second", "a long message I have not sent yet"]);
+    }
+    /// The input stays inside its pane, whatever is above it and however small the pane is.
+    #[test]
+    fn the_input_stays_in_the_pane() {
+        let task = || crate::session::BgTask { id: "1".into(), desc: "a very long description of a background task that goes on and on and on".into(), start: std::time::SystemTime::now() };
+        for (w, h) in [(1200.0, 800.0), (300.0, 400.0), (170.0, 150.0)] {
+            for case in ["plain", "status", "help", "typing", "suggestions", "everything"] {
+                let ctx = egui::Context::default();
+                let mut session = Session::blank(Path::new("."), None, &ctx);
+                session.status = Status::Idle;
+                let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
+                let all = case == "everything";
+                if case == "status" || all {
+                    session.status = Status::Busy;
+                    session.background = vec![task(), task()];
+                    session.permission_mode = "plan".into();
+                }
+                inp.help = case == "help" || all;
+                if case == "typing" || all {
+                    inp.text = "a line of the message\n".repeat(30);
+                }
+                if case == "suggestions" {
+                    inp.text = "/".into();
+                    session.commands = (0..40).map(|k| crate::session::CommandInfo { name: format!("c{k}"), description: "does something".repeat(8), hint: String::new() }).collect();
+                }
+                let inner = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(w, h));
+                let id = egui::Id::unique("input");
+                let (mut last_h, mut focus) = (48.0, true);
+                for _ in 0..8 {
+                    let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 900.0))), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let (_, rect) = place(inner, last_h);
+                        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        footer(&mut fui, FooterCtx { inp: &mut inp, attachments: &mut attachments, session: &mut session, md: &mut md, focused: true, focus_request: &mut focus, input_id: id });
+                        last_h = fui.min_rect().height();
+                    });
+                    out.textures_delta.clear();
+                }
+                let (_, rect) = place(inner, last_h);
+                let what = format!("{case} in {w}x{h}");
+                assert!(last_h <= rect.height() + 1.0, "{what}: the footer is {last_h} tall, with room for {}", rect.height());
+                let text = ctx.read_response(id).unwrap_or_else(|| panic!("{what}: no input")).rect;
+                assert!(text.left() >= inner.left() - 1.0 && text.right() <= inner.right() + 1.0, "{what}: the input is {text:?} in {inner:?}");
+                assert!(case == "typing" || all || (text.bottom() <= inner.bottom() + 1.0 && text.top() >= inner.top()), "{what}: the input is {text:?} in {inner:?}");
+                if case == "typing" {
+                    assert!(last_h > 100.0_f32.min(h * 0.6), "{what}: the input grows with the message: {last_h}");
+                }
+            }
+        }
+    }
 }

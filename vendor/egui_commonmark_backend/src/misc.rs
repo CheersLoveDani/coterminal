@@ -327,15 +327,14 @@ impl Link {
                 sec.format.color = link_color;
                 sec.format.underline = egui::Stroke::new(1.0, link_color);
             }
-            let ctrl = ui.input(|i| i.modifiers.ctrl);
             let is_file = destination.starts_with("file:///");
             let shown = destination.strip_prefix("file:///").unwrap_or(&destination).to_string();
-            let hint = if is_file { "Click to view" } else { "Ctrl+click to open" };
+            let hint = if is_file { "Click to view" } else { "Click to open in your browser" };
             let r = ui
                 .add(egui::Label::new(layout_job).sense(egui::Sense::click()))
-                .on_hover_cursor(if ctrl || is_file { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{shown}\n{hint}"));
-            if r.clicked() && (ctrl || is_file) {
+            if r.clicked() {
                 open_target(ui.ctx(), &destination);
             }
             r

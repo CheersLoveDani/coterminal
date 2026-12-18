@@ -7,8 +7,35 @@ use std::path::Path;
 pub use crate::theme::{accent, bash, dim, gray, green, red};
 const THUMB: Vec2 = Vec2::new(432.0, 312.0);
 
-pub enum ImageRef {
-    Bytes(Img),
+/// The picture open at full size, and the set it can be stepped through with: every picture
+/// in the same turn of the conversation.
+pub struct ImageRef {
+    images: Vec<Img>,
+    index: usize,
+}
+
+impl ImageRef {
+    fn one(img: &Img) -> Self {
+        Self { images: vec![img.clone()], index: 0 }
+    }
+}
+
+/// Give a picture that was just opened its set: the pictures from the prompt before it up to
+/// the next prompt, in order.
+fn gather_turn(opened: &mut ImageRef, entries: &[Entry]) {
+    let uri = opened.images[opened.index].uri.clone();
+    let Some(at) = entries.iter().position(|e| entry_images(e).iter().any(|i| i.uri == uri)) else { return };
+    let start = entries[..=at].iter().rposition(|e| matches!(e, Entry::User { .. })).unwrap_or(0);
+    let end = entries[at + 1..].iter().position(|e| matches!(e, Entry::User { .. })).map_or(entries.len(), |k| at + 1 + k);
+    let mut images: Vec<Img> = Vec::new();
+    for img in entries[start..end].iter().flat_map(entry_images) {
+        if !images.iter().any(|i| i.uri == img.uri) {
+            images.push(img.clone());
+        }
+    }
+    if let Some(index) = images.iter().position(|i| i.uri == uri) {
+        *opened = ImageRef { images, index };
+    }
 }
 
 pub struct Jump {
@@ -19,17 +46,68 @@ pub struct Jump {
 
 const JUMP_FLASH_SECS: f32 = 1.6;
 
+/// How tall a row was when it was last laid out, and what it was laid out from. When any of that
+/// has changed the height is still a good guess, and is used as one until the row is done again.
+#[derive(Clone, Copy)]
+struct Measured {
+    sig: u64,
+    width: f32,
+    height: f32,
+}
+
 #[derive(Default)]
 pub struct HeightCache {
     width: f32,
+    /// The frame in which the width last changed.
+    resized_at: u64,
     verbose: bool,
-    rows: Vec<Option<(u64, f32)>>,
+    rows: Vec<Option<Measured>>,
     layout: Vec<Row>,
     layout_len: usize,
     textured: std::collections::HashSet<usize>,
-    seen_width: f32,
     anchor: Option<(usize, f32)>,
     pub at_bottom: bool,
+    shift: Shift,
+    /// Rows still to be laid out again.
+    waiting: usize,
+}
+
+/// How much longer the content got out of sight, after it was drawn: above the view, and in all.
+#[derive(Default, Clone, Copy)]
+pub struct Shift {
+    above: f32,
+    all: f32,
+}
+
+impl HeightCache {
+    pub fn take_shift(&mut self) -> Shift {
+        std::mem::take(&mut self.shift)
+    }
+}
+
+/// Time to spend in each frame on rows that are out of sight, between all the panes.
+const MEASURE_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
+
+thread_local! {
+    static MEASURED: std::cell::Cell<(u64, std::time::Duration)> = const { std::cell::Cell::new((0, std::time::Duration::ZERO)) };
+}
+
+/// A guess at the height of a row that has never been laid out.
+fn guess_height(members: &[Entry], group: bool, width: f32) -> f32 {
+    if group {
+        return 24.0;
+    }
+    let text = |t: &str| (t.len() as f32 * 8.5 / width.max(100.0) + t.bytes().filter(|b| *b == b'\n').count() as f32 + 1.0) * 21.0;
+    let words = match &members[0] {
+        Entry::User { text: t, .. } => text(t) + 12.0,
+        Entry::Text { text: t, .. } => text(t),
+        Entry::Tool { .. } => 60.0,
+        Entry::Bash { .. } => 60.0,
+        _ => 21.0,
+    };
+    let images = entry_images(&members[0]).len() as f32;
+    let across = (width / (THUMB.x + 8.0)).floor().max(1.0);
+    words + (images / across).ceil() * THUMB.y
 }
 
 thread_local! {
@@ -290,6 +368,50 @@ fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCac
     }
 }
 
+fn row_ui(ui: &mut Ui, row: Row, members: &[Entry], md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool, session: &Session) -> egui::Rect {
+    if row.group {
+        ui.scope(|ui| group_ui(ui, row.start, members, md, lightbox, session)).response.rect
+    } else {
+        ui.push_id(row.start, |ui| entry_ui(ui, &members[0], md, lightbox, verbose, session)).response.rect
+    }
+}
+
+/// Lay out rows that are out of sight, nearest first, for as long as this frame's share of time
+/// lasts. A long conversation takes half a second to lay out, so it is never done in one go.
+fn measure_rows(ui: &mut Ui, session: &Session, md: &mut CommonMarkCache, verbose: bool, heights: &mut HeightCache, above: &[(usize, u64, f32, bool)], below: &[(usize, u64, f32, bool)]) {
+    let (frame, width) = (ui.ctx().cumulative_frame_nr(), heights.width);
+    let (at, spent) = MEASURED.get();
+    let spent = if at == frame { spent } else { Default::default() };
+    let started = std::time::Instant::now();
+    // The same scope as the real rows, so that what is folded open there counts as open here.
+    let place = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), ui.clip_rect().top() - 1.0e6), egui::vec2(width, 1.0e5));
+    let mut aside = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).max_rect(place).layout(egui::Layout::top_down(egui::Align::Min)).invisible());
+    let (mut above, mut below) = (above.iter().rev(), below.iter());
+    loop {
+        let mut more = false;
+        for (is_above, next) in [(true, above.next()), (false, below.next())] {
+            let Some(&(k, sig, guess, near)) = next else { continue };
+            // Rows about to come into view are done whatever the time.
+            if !near && spent + started.elapsed() >= MEASURE_BUDGET {
+                continue;
+            }
+            more = true;
+            let row = heights.layout[k];
+            let height = row_ui(&mut aside, row, &session.entries[row.start..row.end], md, &mut None, verbose, session).height();
+            heights.rows[row.start] = Some(Measured { sig, width, height });
+            heights.waiting -= 1;
+            heights.shift.all += height - guess;
+            if is_above {
+                heights.shift.above += height - guess;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    MEASURED.set((frame, spent + started.elapsed()));
+}
+
 pub fn transcript(
     ui: &mut Ui,
     session: &Session,
@@ -300,20 +422,25 @@ pub fn transcript(
     heights: &mut HeightCache,
 ) -> Option<usize> {
     ui.spacing_mut().item_spacing.y = 8.0;
+    let had_lightbox = lightbox.is_some();
     let viewport_top = ui.clip_rect().top();
     let mut prompt_above: Option<(usize, f32)> = None;
     let width = ui.available_width();
-    let settled = heights.seen_width == width || heights.rows.is_empty();
-    heights.seen_width = width;
-    let mut restore: Option<(usize, f32)> = None;
-    if heights.verbose != verbose || (heights.width != width && settled) {
-        let textured = std::mem::take(&mut heights.textured);
-        restore = heights.anchor.filter(|_| !heights.at_bottom && !heights.rows.is_empty());
-        *heights = HeightCache { width, verbose, textured, seen_width: width, at_bottom: heights.at_bottom, ..Default::default() };
-    } else if heights.width != width {
-        ui.ctx().request_repaint();
+    let frame = ui.ctx().cumulative_frame_nr();
+    if heights.width != width {
+        heights.width = width;
+        heights.resized_at = frame;
     }
-    let stable = heights.width == width && restore.is_none();
+    let mut restore: Option<(usize, f32)> = None;
+    if heights.verbose != verbose {
+        heights.verbose = verbose;
+        heights.layout.clear();
+        restore = heights.anchor.filter(|_| !heights.at_bottom && !heights.rows.is_empty());
+    }
+    let restoring = restore.is_some();
+    let mut jumped = false;
+    // Rows out of sight that have to be laid out again, as places in `layout`.
+    let (mut above, mut below): (Vec<(usize, u64, f32, bool)>, Vec<(usize, u64, f32, bool)>) = Default::default();
     let mut anchor: Option<(usize, f32)> = None;
     if heights.layout_len != session.entries.len() || heights.layout.is_empty() {
         heights.layout = transcript_rows(&session.entries, verbose);
@@ -340,12 +467,25 @@ pub fn transcript(
             let open = ui.data(|d| d.get_temp::<bool>(ui.make_persistent_id(("lookup_group", row.start))).unwrap_or(false));
             sig ^= 0x9e37_79b9 * (1 + open as u64);
         }
-        let cached = heights.rows[row.start].filter(|(s, _)| *s == sig).map(|(_, h)| h);
+        sig ^= (verbose as u64) << 63;
+        let known = heights.rows[row.start];
+        let fresh = known.is_some_and(|m| m.sig == sig && m.width == width);
+        let height = known.map_or_else(|| guess_height(members, row.group, width), |m| m.height);
         let jumping = jump.as_ref().is_some_and(|j| (row.start..row.end).contains(&j.entry));
         let top = ui.cursor().top() + skipped;
-        let rect = match cached {
-            Some(h) if !jumping && (top > visible.bottom() || top + h < visible.top()) => {
-                let far = top > visible.bottom() + TEXTURE_KEEP_MARGIN || top + h < visible.top() - TEXTURE_KEEP_MARGIN;
+        let near = top <= visible.bottom() && top + height >= visible.top();
+        // Drawing a row above the view at a new height would push what is in view down: those are
+        // measured apart, below, and the view moved along.
+        let draw = jumping || (near && (fresh || top + height >= viewport_top));
+        let rect = match draw {
+            false => {
+                if !fresh {
+                    if top < viewport_top { &mut above } else { &mut below }.push((k, sig, height, near));
+                }
+                let h = height;
+                // Animations take far more room than still pictures.
+                let keep = if heights.textured.contains(&row.start) && members.iter().flat_map(entry_images).any(|i| i.uri.ends_with(".gif")) { OFFSCREEN_MARGIN } else { TEXTURE_KEEP_MARGIN };
+                let far = top > visible.bottom() + keep || top + h < visible.top() - keep;
                 if far && heights.textured.remove(&row.start) {
                     for img in members.iter().flat_map(entry_images) {
                         ui.ctx().forget_image(&img.uri);
@@ -355,17 +495,13 @@ pub fn transcript(
                 skipped += h + spacing;
                 egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, h))
             }
-            _ => {
+            true => {
                 flush(ui, &mut skipped);
                 if members.iter().any(|e| !entry_images(e).is_empty()) {
                     heights.textured.insert(row.start);
                 }
-                let rect = if row.group {
-                    ui.scope(|ui| group_ui(ui, row.start, members, md, lightbox, session)).response.rect
-                } else {
-                    ui.push_id(row.start, |ui| entry_ui(ui, &members[0], md, lightbox, verbose, session)).response.rect
-                };
-                heights.rows[row.start] = Some((sig, rect.height()));
+                let rect = row_ui(ui, row, members, md, lightbox, verbose, session);
+                heights.rows[row.start] = Some(Measured { sig, width, height: rect.height() });
                 rect
             }
         };
@@ -395,6 +531,7 @@ pub fn transcript(
         if !j.scrolled {
             ui.scroll_to_rect(rect, Some(egui::Align::TOP));
             j.scrolled = true;
+            jumped = true;
         }
         let fade = 1.0 - j.at.elapsed().as_secs_f32() / JUMP_FLASH_SECS;
         if fade > 0.0 {
@@ -403,10 +540,13 @@ pub fn transcript(
         }
     }
     flush(ui, &mut skipped);
+    if let Some(opened) = lightbox.as_mut().filter(|_| !had_lightbox) {
+        gather_turn(opened, &session.entries);
+    }
     if ui.cursor().top() < visible.top() {
         ui.ctx().request_repaint();
     }
-    if stable {
+    if !restoring {
         heights.anchor = anchor;
     }
     if jump.as_ref().is_some_and(|j| j.entry >= session.entries.len() || j.at.elapsed().as_secs_f32() > JUMP_FLASH_SECS) {
@@ -417,7 +557,107 @@ pub fn transcript(
             live_ui(ui, md, &session.live_text, &session.cwd);
         });
     }
+    heights.waiting = above.len() + below.len();
+    if heights.waiting > 0 {
+        if ui.input(|i| i.pointer.any_down()) {
+            // A drag of the scroll bar or a selection holds on to where things are.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        } else {
+            // While the width is still changing anything measured now would be thrown away.
+            if heights.resized_at != frame && !restoring && !jumped {
+                measure_rows(ui, session, md, verbose, heights, &above, &below);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
     prompt_above.filter(|&(_, bottom)| bottom < viewport_top).map(|(i, _)| i)
+}
+
+/// Whether a transcript keeps itself at the newest text. egui's own version lets go unless the
+/// view is at the end to the exact pixel, and does not redraw after moving.
+pub struct Follow {
+    pub on: bool,
+    offset: f32,
+    /// How much is below the view.
+    below: f32,
+    /// Where to put the view next frame.
+    to: Option<f32>,
+    width: f32,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self { on: true, offset: 0.0, below: 0.0, to: None, width: 0.0 }
+    }
+}
+
+impl Follow {
+    /// Scrolling down to within this of the end is as good as reaching it.
+    const NEAR: f32 = 40.0;
+
+    /// Take in where the view ended up this frame, and work out where it should be instead.
+    fn update(&mut self, offset: f32, end: f32, shift: Shift) {
+        let end = end.max(0.0);
+        let (moved, below) = (offset - self.offset, end - offset);
+        if below <= 0.5 || (moved > 0.5 && below <= Self::NEAR) {
+            self.on = true;
+        } else if moved < -0.5 {
+            self.on = false;
+        }
+        let (grown_end, moved_to) = ((end + shift.all).max(0.0), (offset + shift.above).max(0.0));
+        self.to = if self.on { (below + shift.all).abs().gt(&0.5).then_some(grown_end).filter(|_| below > -0.5) } else { (shift.above != 0.0).then_some(moved_to) };
+        let end = grown_end;
+        self.offset = self.to.unwrap_or(offset);
+        self.below = end - self.offset;
+    }
+}
+
+/// Show `area`, keeping it at the end for as long as `follow` is on.
+pub fn follow_scroll<R>(ui: &mut Ui, follow: &mut Follow, area: egui::ScrollArea, add: impl FnOnce(&mut Ui) -> (R, Shift)) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let bounce = ui.spacing().scroll.kinetic.rubber_band;
+    let area = match follow.to.take() {
+        Some(to) => {
+            // egui still has last frame's length in mind, and would take a place past that for
+            // an overscroll to spring back from.
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
+            area.vertical_scroll_offset(to)
+        }
+        None => area,
+    };
+    let out = area.show(ui, add);
+    ui.spacing_mut().scroll.kinetic.rubber_band = bounce;
+    let egui::scroll_area::ScrollAreaOutput { inner: (inner, shift), id, state, content_size, inner_rect } = out;
+    let offset = state.unclamped_offset().y;
+    follow.update(offset, content_size.y - inner_rect.height(), shift);
+    let resized = follow.width != inner_rect.width();
+    follow.width = inner_rect.width();
+    if let Some(to) = follow.to {
+        ui.ctx().request_repaint();
+        // Far enough off that this frame would be seen to jump: draw it again before it is shown.
+        if resized || (to - offset - shift.above).abs() > inner_rect.height() {
+            ui.ctx().request_discard("the view moved");
+        }
+    }
+    egui::scroll_area::ScrollAreaOutput { inner, id, state, content_size, inner_rect }
+}
+
+/// The button over the bottom of a transcript that has been scrolled up.
+pub fn jump_to_latest(ui: &mut Ui, area: egui::Rect, follow: &mut Follow) {
+    if follow.on || follow.below <= Follow::NEAR {
+        return;
+    }
+    let th = crate::theme::cur();
+    let galley = ui.painter().layout_no_wrap("↓ Jump to latest".to_string(), crate::theme::ui_bold(12.5), th.info);
+    let size = galley.size() + egui::vec2(24.0, 12.0);
+    let rect = egui::Rect::from_center_size(egui::pos2(area.center().x, area.bottom() - size.y / 2.0 - 10.0), size);
+    let resp = ui.interact(rect, ui.scope_id().with("jump_to_latest"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if resp.hovered() { gray(0x33) } else { gray(0x22) };
+    ui.painter().rect(rect, size.y / 2.0, fill, egui::Stroke::new(1.0, crate::theme::alpha(th.info, 0.7)), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, th.info);
+    if resp.clicked() {
+        follow.on = true;
+        ui.ctx().request_repaint();
+    }
 }
 
 pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: usize) -> bool {
@@ -691,7 +931,7 @@ fn tool_ui(
             let body = if full { shown.full.as_str() } else { shown.preview.as_str() };
             ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
             for url in &shown.urls {
-                ctrl_link(ui, url, url);
+                link(ui, url, url);
             }
             if !full && (shown.lines > 4 || r.text.len() > 600) {
                 egui::CollapsingHeader::new(RichText::new(format!("… {} lines", shown.lines)).small().color(dim()))
@@ -741,14 +981,13 @@ pub fn find_urls(text: &str) -> Vec<String> {
     out
 }
 
-pub fn ctrl_link(ui: &mut Ui, text: &str, target: &str) {
+pub fn link(ui: &mut Ui, text: &str, target: &str) {
     let color = ui.visuals().hyperlink_color;
-    let ctrl = ui.input(|i| i.modifiers.command);
     let r = ui
         .add(egui::Label::new(RichText::new(text).color(color).underline()).sense(Sense::click()))
-        .on_hover_cursor(if ctrl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
-        .on_hover_text(format!("{}\n{}", target.strip_prefix("file:///").unwrap_or(target), crate::os::label("Ctrl+click to open")));
-    if r.clicked() && ctrl {
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{}\nClick to open", target.strip_prefix("file:///").unwrap_or(target)));
+    if r.clicked() {
         open_target(ui.ctx(), target);
     }
 }
@@ -905,9 +1144,13 @@ fn clip(s: &str, max: usize) -> String {
 const THUMB_PIXELS: (u32, u32) = (864, 624);
 
 enum Thumb {
+    /// Only its size has been asked for so far.
+    Unseen,
     Loading,
     Ready(egui::TextureHandle),
-    /// Not something to shrink (an animation, or a format that would not decode): drawn the plain way.
+    /// An animation: each frame, and the time into the loop at which it ends.
+    Moving(std::sync::Arc<Vec<(egui::TextureHandle, f64)>>),
+    /// Not something that would decode: drawn the plain way.
     Plain,
 }
 
@@ -915,25 +1158,128 @@ enum Thumb {
 static THUMBS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Vec2, Thumb)>>> = std::sync::LazyLock::new(Default::default);
 
 fn forget_thumb(uri: &str) {
-    THUMBS.lock().unwrap().remove(uri);
+    THUMBS.lock().unwrap_or_else(|e| e.into_inner()).remove(uri);
 }
 
-/// Shrink a picture on another thread and hand the result to the graphics card.
+/// Pictures waiting to be shrunk, and how many threads are at it.
+static THUMB_JOBS: std::sync::Mutex<(Vec<(Img, egui::Context)>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
+const THUMB_WORKERS: usize = 3;
+
+/// Shrink a picture on another thread and hand the result to the graphics card. A conversation can
+/// hold a thousand pictures and asks for them all when it opens, so only a few are decoded at once.
 fn load_thumb(img: &Img, ctx: &egui::Context) {
-    let (uri, bytes, ctx) = (img.uri.clone(), img.bytes.clone(), ctx.clone());
-    std::thread::spawn(move || {
-        let made = image::load_from_memory(&bytes).ok().map(|full| {
-            let small = if full.width() > THUMB_PIXELS.0 || full.height() > THUMB_PIXELS.1 { full.thumbnail(THUMB_PIXELS.0, THUMB_PIXELS.1) } else { full };
-            let rgba = small.to_rgba8();
-            let pixels = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-            ctx.load_texture(uri.clone(), pixels, egui::TextureOptions::LINEAR)
+    let mut jobs = THUMB_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.0.push((img.clone(), ctx.clone()));
+    if jobs.1 < THUMB_WORKERS {
+        jobs.1 += 1;
+        std::thread::spawn(|| {
+            loop {
+                let (img, ctx) = {
+                    let mut jobs = THUMB_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                    // The newest first: that is what is on screen now.
+                    let Some(job) = jobs.0.pop() else {
+                        jobs.1 -= 1;
+                        return;
+                    };
+                    job
+                };
+                // A picture that cannot be read must not take the worker with it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_thumb(&img, &ctx)));
+            }
         });
-        // Scrolled far away while this was loading: the entry is gone and the texture is not wanted.
-        if let Some(slot) = THUMBS.lock().unwrap().get_mut(&uri) {
-            slot.1 = made.map_or(Thumb::Plain, Thumb::Ready);
+    }
+}
+
+fn make_thumb(img: &Img, ctx: &egui::Context) {
+    let (uri, bytes) = (&img.uri, &img.bytes);
+    // Scrolled away while this was waiting.
+    if !matches!(THUMBS.lock().unwrap_or_else(|e| e.into_inner()).get(uri), Some((_, Thumb::Loading))) {
+        return;
+    }
+    if bytes.starts_with(b"GIF8") {
+        let made = moving_thumb(img, ctx);
+        if let Some(slot) = THUMBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(uri) {
+            slot.1 = made.map_or(Thumb::Plain, |frames| Thumb::Moving(std::sync::Arc::new(frames)));
         }
         ctx.request_repaint();
+        return;
+    }
+    let made = image::load_from_memory(bytes).ok().map(|full| {
+        let small = if full.width() > THUMB_PIXELS.0 || full.height() > THUMB_PIXELS.1 { full.thumbnail(THUMB_PIXELS.0, THUMB_PIXELS.1) } else { full };
+        let rgba = small.to_rgba8();
+        let pixels = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+        ctx.load_texture(uri.clone(), pixels, egui::TextureOptions::LINEAR)
     });
+    // Scrolled far away while this was loading: the entry is gone and the texture is not wanted.
+    if let Some(slot) = THUMBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(uri) {
+        slot.1 = made.map_or(Thumb::Plain, Thumb::Ready);
+    }
+    ctx.request_repaint();
+}
+
+/// The frames of an animation, shrunk. A long one loses every other frame, as often as it takes to
+/// stay within a fixed amount of memory: full size, a few seconds of GIF is hundreds of megabytes.
+fn moving_thumb(img: &Img, ctx: &egui::Context) -> Option<Vec<(egui::TextureHandle, f64)>> {
+    use image::AnimationDecoder;
+    const MOST_BYTES: usize = 48 * 1024 * 1024;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&img.bytes[..])).ok()?;
+    let mut frames: Vec<(egui::ColorImage, f64)> = Vec::new();
+    let (mut size, mut step) = (0, 1);
+    for (k, frame) in decoder.into_frames().enumerate() {
+        let Ok(frame) = frame else { break };
+        // Scrolled away before it was done.
+        if k % 16 == 0 && !matches!(THUMBS.lock().unwrap_or_else(|e| e.into_inner()).get(&img.uri), Some((_, Thumb::Loading))) {
+            return None;
+        }
+        let (ms, per) = frame.delay().numer_denom_ms();
+        let took = (ms as f64 / per.max(1) as f64 / 1000.0).max(0.02);
+        if k % step != 0 {
+            // Left out: the frame before it stays up for longer.
+            if let Some(last) = frames.last_mut() {
+                last.1 += took;
+            }
+            continue;
+        }
+        let full = image::DynamicImage::ImageRgba8(frame.into_buffer());
+        let (w, h) = (THUMB.x as u32, THUMB.y as u32);
+        let small = if full.width() > w || full.height() > h { full.thumbnail(w, h) } else { full }.to_rgba8();
+        size += small.as_raw().len();
+        frames.push((egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()), took));
+        if size > MOST_BYTES {
+            step *= 2;
+            let mut kept: Vec<(egui::ColorImage, f64)> = Vec::new();
+            for (k, (image, took)) in frames.drain(..).enumerate() {
+                if k % 2 == 0 {
+                    kept.push((image, took));
+                } else if let Some(last) = kept.last_mut() {
+                    last.1 += took;
+                }
+            }
+            frames = kept;
+            size = frames.iter().map(|(image, _)| image.pixels().len() * 4).sum();
+        }
+    }
+    let mut end = 0.0;
+    let made: Vec<_> = frames
+        .into_iter()
+        .map(|(image, took)| {
+            end += took;
+            (ctx.load_texture(img.uri.clone(), image, egui::TextureOptions::LINEAR), end)
+        })
+        .collect();
+    (!made.is_empty()).then_some(made)
+}
+
+/// Let go of everything held for a picture opened at full size. egui keeps each frame of an
+/// animation under a name of its own, which forgetting the picture leaves behind.
+fn forget_full(ctx: &egui::Context, uri: &str) {
+    if uri.ends_with(".gif") {
+        let frames = ctx.data(|d| d.get_temp::<egui::FrameDurations>(egui::Id::unique(uri))).map_or(0, |f| f.all().len());
+        for k in 0..frames {
+            ctx.forget_image(&format!("{uri}#{k}"));
+        }
+    }
+    ctx.forget_image(uri);
 }
 
 /// Draw a picture at up to `scale` times its own size, inside `max`. A screenshot is far bigger
@@ -945,22 +1291,32 @@ pub fn thumb(ui: &mut Ui, img: &Img, scale: f32, max: Vec2, radius: u8, sense: S
         ui.add(if scale.is_finite() { image.fit_to_original_size(scale) } else { image })
     };
     let (full, texture) = {
-        let mut thumbs = THUMBS.lock().unwrap();
+        let mut thumbs = THUMBS.lock().unwrap_or_else(|e| e.into_inner());
         let slot = thumbs.entry(img.uri.clone()).or_insert_with(|| {
-            let animated = img.bytes.starts_with(b"GIF8");
             let size = image::ImageReader::new(std::io::Cursor::new(&img.bytes[..])).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
-            match size.filter(|(w, h)| !animated && *w > 0 && *h > 0) {
-                Some((w, h)) => {
-                    load_thumb(img, ui.ctx());
-                    (Vec2::new(w as f32, h as f32), Thumb::Loading)
-                }
+            match size.filter(|(w, h)| *w > 0 && *h > 0) {
+                Some((w, h)) => (Vec2::new(w as f32, h as f32), Thumb::Unseen),
                 None => (Vec2::ZERO, Thumb::Plain),
             }
         });
+        // Rows that are only being measured do not need the picture itself.
+        if matches!(slot.1, Thumb::Unseen) && ui.is_visible() {
+            slot.1 = Thumb::Loading;
+            load_thumb(img, ui.ctx());
+        }
         match &slot.1 {
             Thumb::Plain => return plain(ui),
-            Thumb::Loading => (slot.0, None),
+            Thumb::Unseen | Thumb::Loading => (slot.0, None),
             Thumb::Ready(texture) => (slot.0, Some(texture.clone())),
+            Thumb::Moving(frames) => {
+                let length = frames.last().map_or(1.0, |f| f.1);
+                let now = ui.input(|i| i.time) % length;
+                let k = frames.iter().position(|f| now < f.1).unwrap_or(0);
+                if frames.len() > 1 && ui.is_visible() && ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, max)) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((frames[k].1 - now).max(0.02)));
+                }
+                (slot.0, Some(frames[k].0.clone()))
+            }
         }
     };
     let size = full * scale.min(max.x / full.x).min(max.y / full.y);
@@ -979,7 +1335,7 @@ pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
         for img in images {
             let r = thumb(ui, img, 1.2, THUMB, 4, Sense::click());
             if r.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                *lightbox = Some(ImageRef::Bytes(img.clone()));
+                *lightbox = Some(ImageRef::one(img));
             }
         }
     });
@@ -989,24 +1345,77 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
     ui.vertical(|ui| {
         let r = thumb(ui, img, 1.2, THUMB, 4, Sense::click());
         if r.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-            *lightbox = Some(ImageRef::Bytes(img.clone()));
+            *lightbox = Some(ImageRef::one(img));
         }
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         ui.label(RichText::new(name).small().color(dim()));
     });
 }
 
-pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
-    let Some(img) = lightbox.as_ref() else { return };
-    let screen = ctx.content_rect().size() * 0.9;
-    let image = match img {
-        ImageRef::Bytes(i) => egui::Image::from_bytes(i.uri.clone(), i.bytes.clone()),
+/// A tall button with a chevron, for stepping through pictures. `forward` points it right.
+fn step_button(ui: &mut Ui, forward: bool, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 72.0), if enabled { Sense::click() } else { Sense::hover() });
+    let color = if !enabled {
+        gray(0x3a)
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 6, gray(0x2a));
+        Color32::WHITE
+    } else {
+        gray(0xa0)
     };
+    let (c, dx) = (rect.center(), if forward { 5.0 } else { -5.0 });
+    let stroke = egui::Stroke::new(2.0, color);
+    ui.painter().line_segment([c + egui::vec2(-dx, -10.0), c + egui::vec2(dx, 0.0)], stroke);
+    ui.painter().line_segment([c + egui::vec2(dx, 0.0), c + egui::vec2(-dx, 10.0)], stroke);
+    let tip = if forward { "Next picture (→)" } else { "Previous picture (←)" };
+    enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
+}
+
+pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
+    let Some(open) = lightbox.as_mut() else { return };
+    let count = open.images.len();
+    let index = open.index.min(count - 1);
+    let img = open.images[index].clone();
+    // Leave room for the arrows beside the picture and the counter under it.
+    let room = ctx.content_rect().size() * 0.9 - if count > 1 { Vec2::new(140.0, 70.0) } else { Vec2::splat(40.0) };
+    let mut step: isize = 0;
+    if count > 1 {
+        ctx.input_mut(|i| {
+            step += i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as isize + i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as isize;
+            step -= i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as isize + i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as isize;
+        });
+    }
     let resp = egui::Modal::new(egui::Id::unique("lightbox")).show(ctx, |ui| {
-        ui.add(image.fit_to_original_size(1.0).max_size(screen - Vec2::splat(40.0)).sense(Sense::click())).clicked()
+        let picture = |ui: &mut Ui| ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(room).sense(Sense::click())).clicked();
+        if count == 1 {
+            return picture(ui);
+        }
+        let mut close = false;
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if step_button(ui, false, index > 0) {
+                    step -= 1;
+                }
+                close = picture(ui);
+                if step_button(ui, true, index + 1 < count) {
+                    step += 1;
+                }
+            });
+            ui.label(RichText::new(format!("{} of {count}  ·  ← → to step, Esc to close", index + 1)).small().color(dim()));
+        });
+        close
     });
-    if resp.inner || resp.should_close() {
+    let next = (index as isize + step).clamp(0, count as isize - 1) as usize;
+    let closing = resp.inner || resp.should_close();
+    // The full-size copy is big: let go of it as soon as it is no longer the one on show.
+    if closing || next != index {
+        forget_full(ctx, &img.uri);
+    }
+    if closing {
         *lightbox = None;
+    } else {
+        open.index = next;
     }
 }
 
@@ -1550,7 +1959,7 @@ mod md_tests {
         let mut heights = HeightCache::default();
         let mut length = |screen: f32, offset: f32| {
             let mut out = 0.0;
-            for _ in 0..3 {
+            for _ in 0..500 {
                 let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, screen))), ..Default::default() };
                 let mut full = ctx.run_ui(input, |ui| {
                     let area = egui::ScrollArea::vertical().vertical_scroll_offset(offset).auto_shrink([false, false]).show(ui, |ui| {
@@ -1559,6 +1968,9 @@ mod md_tests {
                     out = area.content_size.y;
                 });
                 full.textures_delta.clear();
+                if heights.waiting == 0 {
+                    break;
+                }
             }
             out
         };
@@ -1568,6 +1980,194 @@ mod md_tests {
             let seen = length(700.0, offset);
             assert!((seen - all).abs() < 2.0, "at offset {offset}: {seen} vs {all}");
         }
+    }
+
+    #[test]
+    fn a_long_animation_is_cut_to_size_and_keeps_its_length() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for k in 0..240u32 {
+                let picture = image::RgbaImage::from_pixel(500, 400, image::Rgba([k as u8, 0, 0, 255]));
+                encoder.encode_frame(image::Frame::from_parts(picture, 0, 0, image::Delay::from_numer_denom_ms(50, 1))).unwrap();
+            }
+        }
+        let img = Img::from_bytes(bytes, "gif");
+        let ctx = egui::Context::default();
+        THUMBS.lock().unwrap().insert(img.uri.clone(), (Vec2::new(500.0, 400.0), Thumb::Loading));
+        let frames = moving_thumb(&img, &ctx).expect("it decodes");
+        let bytes: usize = frames.iter().map(|(t, _)| t.resolution()[0] * t.resolution()[1] * 4).sum();
+        assert!(frames.len() >= 60 && bytes <= 50 * 1024 * 1024, "{} frames, {bytes} bytes", frames.len());
+        assert!((frames.last().unwrap().1 - 12.0).abs() < 0.1, "still twelve seconds: {}", frames.last().unwrap().1);
+        // One that has scrolled away is dropped.
+        forget_thumb(&img.uri);
+        assert!(moving_thumb(&img, &ctx).is_none());
+    }
+
+    /// How long frames take while a real conversation changes width:
+    /// `BENCH_SESSION=<id> cargo test --release resize_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn resize_cost() {
+        let ctx = egui::Context::default();
+        let session = crate::session::load_for_test(&std::env::var("BENCH_SESSION").unwrap(), &ctx);
+        let (mut md, mut heights, mut follow) = (CommonMarkCache::default(), HeightCache::default(), Follow::default());
+        let mut frame = |heights: &mut HeightCache, name: &str, width: f32| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0))), ..Default::default() };
+            let started = std::time::Instant::now();
+            let mut out = ctx.run_ui(input, |ui| {
+                let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                follow_scroll(ui, &mut follow, area, |ui| {
+                    transcript(ui, &session, &mut md, &mut None, false, &mut None, heights);
+                    ((), heights.take_shift())
+                });
+            });
+            let shapes = std::mem::take(&mut out.shapes);
+            ctx.tessellate(shapes, 1.0);
+            out.textures_delta.clear();
+            let took = started.elapsed().as_secs_f32() * 1000.0;
+            if !name.is_empty() || took > 16.0 {
+                println!("{name:<22}{took:>8.1} ms");
+            }
+        };
+        println!("{} entries", session.entries.len());
+        frame(&mut heights, "first", 900.0);
+        for _ in 0..3 {
+            frame(&mut heights, "still", 900.0);
+        }
+        for k in 1..6 {
+            frame(&mut heights, "dragging", 900.0 + 10.0 * k as f32);
+        }
+        for _ in 0..4 {
+            frame(&mut heights, "stopped", 950.0);
+        }
+        for _ in 0..4 {
+            frame(&mut heights, "maximised", 1900.0);
+        }
+        let started = std::time::Instant::now();
+        let mut frames = 0;
+        while heights.waiting > 0 {
+            frame(&mut heights, "", 1900.0);
+            frames += 1;
+        }
+        println!("all measured after {frames} more frames, {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// Rows out of sight are laid out bit by bit after the width changes. What is in view must not
+    /// move while that happens, whether the view is at the end or somewhere in the middle.
+    #[test]
+    fn the_view_holds_still_while_rows_are_measured() {
+        let ctx = egui::Context::default();
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        for k in 0..50 {
+            session.entries.push(Entry::User { text: format!("question {k}"), images: Vec::new() });
+            session.entries.push(Entry::Text { text: format!("{}\n\nNumber {k}.", long_answer()), files: Vec::new() });
+        }
+        let (mut md, mut heights, mut follow) = (CommonMarkCache::default(), HeightCache::default(), Follow::default());
+        let mut frame = |heights: &mut HeightCache, follow: &mut Follow, width: f32, scroll: Option<f32>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))), ..Default::default() };
+            let mut below = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if let Some(to) = scroll {
+                    area = area.vertical_scroll_offset(to);
+                }
+                let shown = follow_scroll(ui, follow, area, |ui| {
+                    transcript(ui, &session, &mut md, &mut None, false, &mut None, heights);
+                    ((), heights.take_shift())
+                });
+                below = shown.content_size.y - shown.inner_rect.height() - shown.state.unclamped_offset().y;
+            });
+            out.textures_delta.clear();
+            below
+        };
+        let mut waited = 0;
+        for width in [700.0, 500.0, 1100.0] {
+            frame(&mut heights, &mut follow, width, None);
+            frame(&mut heights, &mut follow, width, None);
+            while heights.waiting > 0 {
+                let below = frame(&mut heights, &mut follow, width, None);
+                assert!(below.abs() < 1.0, "at the end, width {width}: {below}");
+                waited += 1;
+            }
+        }
+        assert!(waited > 3, "it took more than one frame: {waited}");
+        follow.on = false;
+        frame(&mut heights, &mut follow, 1100.0, Some(60_000.0));
+        for width in [1100.0, 600.0, 900.0] {
+            let was = heights.anchor.unwrap();
+            frame(&mut heights, &mut follow, width, None);
+            let (entry, at) = heights.anchor.unwrap();
+            assert_eq!(entry, was.0, "width {width}");
+            frame(&mut heights, &mut follow, width, None);
+            while heights.waiting > 0 {
+                frame(&mut heights, &mut follow, width, None);
+                let now = heights.anchor.unwrap();
+                assert!(!follow.on && now.0 == entry && (now.1 - at).abs() < 1.0, "width {width}: {entry} at {at}, then {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_follows_new_text_until_scrolled_up() {
+        let ctx = egui::Context::default();
+        let mut follow = Follow::default();
+        let mut time = 0.0;
+        // One frame with `lines` of content and the wheel turned by `wheel` (up is positive).
+        // `click` presses or lets go of the mouse where the button is.
+        let mut frame_with = |follow: &mut Follow, lines: usize, wheel: f32, click: Option<bool>| {
+            time += 0.2;
+            let mut input = egui::RawInput { time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 400.0))), ..Default::default() };
+            let button = egui::pos2(150.0, 375.0);
+            input.events.push(egui::Event::PointerMoved(if click.is_some() { button } else { egui::pos2(100.0, 100.0) }));
+            if let Some(pressed) = click {
+                input.events.push(egui::Event::PointerButton { pos: button, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            }
+            if wheel != 0.0 {
+                input.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, wheel), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+            }
+            let mut below = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                let shown = follow_scroll(ui, follow, area, |ui| (ui.allocate_space(egui::vec2(100.0, lines as f32 * 20.0)), Shift::default()));
+                below = (shown.content_size.y - shown.inner_rect.height()).max(0.0) - shown.state.unclamped_offset().y;
+                jump_to_latest(ui, shown.inner_rect, follow);
+            });
+            out.textures_delta.clear();
+            below
+        };
+        let mut frame = |follow: &mut Follow, lines: usize, wheel: f32| frame_with(follow, lines, wheel, None);
+        for lines in [10, 50, 51, 80] {
+            frame(&mut follow, lines, 0.0);
+            assert!(frame(&mut follow, lines, 0.0).abs() < 1.0, "at the end with {lines} lines");
+        }
+        // A small turn upwards lets go, and it stays let go while text arrives.
+        for _ in 0..3 {
+            frame(&mut follow, 80, 10.0);
+        }
+        assert!(!follow.on);
+        let below = frame(&mut follow, 100, 0.0);
+        assert!(!follow.on && below > 400.0, "left alone while text arrives: {below}");
+        // Scrolling down to just short of the end picks it up again.
+        frame(&mut follow, 100, 15.0 - below);
+        for _ in 0..5 {
+            frame(&mut follow, 100, 0.0);
+        }
+        assert!(follow.on, "close enough to the end");
+        frame(&mut follow, 130, 0.0);
+        assert!(frame(&mut follow, 130, 0.0).abs() < 1.0);
+        // The button goes back to the end and follows from there.
+        frame(&mut follow, 130, 300.0);
+        for _ in 0..5 {
+            frame(&mut follow, 130, 0.0);
+        }
+        assert!(!follow.on);
+        for click in [Some(true), Some(false), None, None] {
+            frame_with(&mut follow, 130, 0.0, click);
+        }
+        assert!(follow.on, "the button was clicked");
+        frame_with(&mut follow, 140, 0.0, None);
+        assert!(frame_with(&mut follow, 140, 0.0, None).abs() < 1.0);
     }
 
     /// Text drawn while it streams (settled part and tail apart) is as tall as the same text

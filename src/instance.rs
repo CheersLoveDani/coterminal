@@ -51,6 +51,88 @@ fn lock(path: &Path) -> bool {
     }
 }
 
+/// Where state went while the package still had its AppData writes redirected by Windows.
+#[cfg(windows)]
+fn redirected_state() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join(r"Packages\Coterminal_szph9wpcx5gz6\LocalCache\Roaming\coterminal\state.json"))
+}
+
+#[cfg(not(windows))]
+fn redirected_state() -> Option<PathBuf> {
+    None
+}
+
+/// Settle which state file this run uses, and whether it is the first to use it. `wait` is for a
+/// copy that is taking over from one that is still closing.
+pub fn open_state(wait: bool) -> (PathBuf, bool) {
+    let redirected = redirected_state();
+    let chosen = std::env::var_os("COTERMINAL_CONFIG").or_else(|| std::env::var_os("CLAUDE_GRID_CONFIG")).map(PathBuf::from);
+    match chosen {
+        Some(path) if Some(&path) != redirected.as_ref() => {
+            let claimed = claim_soon(&path, wait);
+            (path, claimed)
+        }
+        _ => settle(crate::app::default_state(), redirected, wait),
+    }
+}
+
+/// Everything belongs in `home`. Move what an older run left at `old` there, unless a window is using it.
+fn settle(home: PathBuf, old: Option<PathBuf>, wait: bool) -> (PathBuf, bool) {
+    if let Some(old) = old.filter(|p| p.exists()) {
+        if !claim_soon(&old, wait) {
+            return (old, false);
+        }
+        return if claim(&home) && adopt(&old, &home) { (home, true) } else { (old, true) };
+    }
+    let claimed = claim_soon(&home, wait);
+    (home, claimed)
+}
+
+fn claim_soon(config: &Path, wait: bool) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if claim(config) {
+            return true;
+        }
+        if !wait || started.elapsed().as_secs() >= 15 {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Move the state at `old` to `home`, keeping what was there as `state.before-move.json`.
+fn adopt(old: &Path, home: &Path) -> bool {
+    let kept = home.with_extension("before-move.json");
+    let had = home.exists();
+    if had && std::fs::rename(home, &kept).is_err() {
+        return false;
+    }
+    if std::fs::rename(old, home).is_err() {
+        if had {
+            let _ = std::fs::rename(&kept, home);
+        }
+        return false;
+    }
+    for ext in ["restart", "live", "crash.log"] {
+        let _ = std::fs::rename(old.with_extension(ext), home.with_extension(ext));
+    }
+    true
+}
+
+/// Asks the running window to come to the front, in place of a folder.
+const SHOW: &str = "--show";
+
+/// Ask the running instance to come to the front.
+pub fn show(config: &Path) -> bool {
+    // This process was just started by the user, so it may hand the foreground on.
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+    }
+    send(config, Path::new(SHOW))
+}
+
 /// Ask the running instance to open `folder`.
 pub fn send(config: &Path, folder: &Path) -> bool {
     let dir = inbox_dir(config);
@@ -69,9 +151,14 @@ pub fn watch(config: &Path, ctx: &egui::Context) -> Inbox {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Ok(text) = std::fs::read_to_string(&path) {
+                    if text.trim() == SHOW {
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                        found = true;
+                    }
                     let folder = PathBuf::from(text.trim());
                     if folder.is_dir() {
-                        out.lock().unwrap().push(folder);
+                        out.lock().unwrap_or_else(|e| e.into_inner()).push(folder);
                         found = true;
                     }
                 }
@@ -207,4 +294,37 @@ pub fn menu_registered() -> bool {
 #[cfg(not(windows))]
 pub fn set_menu(on: bool) -> bool {
     crate::finder::set(on)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redirected_state_moves_home_once() {
+        let dir = std::env::temp_dir().join(format!("coterminal-move-{}", std::process::id()));
+        let (old, home) = (dir.join("old").join("state.json"), dir.join("home").join("state.json"));
+        for (path, text) in [(&old, "real"), (&home, "stale")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::write(old.with_extension("restart"), "[]").unwrap();
+        assert_eq!(super::settle(home.clone(), Some(old.clone()), false), (home.clone(), true));
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(&home), "real");
+        assert_eq!(read(&home.with_extension("before-move.json")), "stale");
+        assert!(home.with_extension("restart").exists() && !old.exists());
+        // This process holds the lock now, so a second launch is told so and moves nothing.
+        assert_eq!(super::settle(home.clone(), Some(old), false), (home.clone(), false));
+        assert_eq!(read(&home), "real");
+    }
+
+    #[test]
+    fn state_in_use_stays_where_it_is() {
+        let dir = std::env::temp_dir().join(format!("coterminal-busy-{}", std::process::id()));
+        let (old, home) = (dir.join("old").join("state.json"), dir.join("home").join("state.json"));
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "real").unwrap();
+        assert!(super::claim(&old));
+        assert_eq!(super::settle(home.clone(), Some(old.clone()), false), (old.clone(), false));
+        assert!(old.exists() && !home.exists());
+    }
 }

@@ -179,7 +179,7 @@ impl Updater {
                 let settled = now.is_some() && now == last && now != running && std::fs::File::open(&path).is_ok();
                 last = now;
                 if settled {
-                    let mut ready = out.ready.lock().unwrap();
+                    let mut ready = out.ready.lock().unwrap_or_else(|e| e.into_inner());
                     if ready.is_none() {
                         *ready = Some(Ready { version: None });
                         repaint.request_repaint();
@@ -193,9 +193,9 @@ impl Updater {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(20));
                 loop {
-                    if out.auto.load(Ordering::Relaxed) && out.ready.lock().unwrap().is_none() {
+                    if out.auto.load(Ordering::Relaxed) && out.ready.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                         if let Some(version) = install_latest(&path) {
-                            *out.ready.lock().unwrap() = Some(Ready { version: Some(version) });
+                            *out.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ready { version: Some(version) });
                             repaint.request_repaint();
                         }
                     }
@@ -207,7 +207,7 @@ impl Updater {
     }
 
     pub fn ready(&self) -> Option<Ready> {
-        self.shared.ready.lock().unwrap().clone()
+        self.shared.ready.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_auto(&self, on: bool) {

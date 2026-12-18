@@ -110,6 +110,53 @@ pub struct BgTask {
     pub start: std::time::SystemTime,
 }
 
+/// How much of one of the plan's allowances is gone.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Limit {
+    pub label: String,
+    pub percent: f32,
+    /// When it starts again, in seconds since 1970.
+    pub resets: Option<u64>,
+}
+
+impl Limit {
+    /// From the answer to `get_usage`.
+    fn read(v: &Value) -> Vec<Limit> {
+        let limits = v.pointer("/rate_limits/limits").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut out: Vec<Limit> = limits
+            .iter()
+            .filter_map(|l| {
+                let text = |key: &str| l.get(key).and_then(Value::as_str).unwrap_or_default();
+                let label = match (text("group"), l.pointer("/scope/model/display_name").and_then(Value::as_str)) {
+                    ("weekly", Some(model)) => format!("{model} this week"),
+                    ("weekly", None) => "This week".into(),
+                    ("session", _) => "5 hours".into(),
+                    (group, _) => group.replace('_', " "),
+                };
+                Some(Limit { label, percent: l.get("percent")?.as_f64()? as f32, resets: epoch(text("resets_at")) })
+            })
+            .collect();
+        if out.is_empty() {
+            for (key, label) in [("five_hour", "5 hours"), ("seven_day", "This week")] {
+                let Some(l) = v.pointer(&format!("/rate_limits/{key}")) else { continue };
+                let Some(percent) = l.get("utilization").and_then(Value::as_f64) else { continue };
+                out.push(Limit { label: label.into(), percent: percent as f32, resets: l.get("resets_at").and_then(Value::as_str).and_then(epoch) });
+            }
+        }
+        out
+    }
+}
+
+/// Seconds since 1970 of a UTC time such as "2026-12-20T21:59:59.641632+00:00".
+fn epoch(text: &str) -> Option<u64> {
+    let num = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    // Days since 1970, counting years from March so that a leap day comes last.
+    let y = if m <= 2 { y - 1 } else { y };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * ((m + 9) % 12) + 2) / 5 + d - 1 - 719_468;
+    u64::try_from(days * 86_400 + num(11, 13)? * 3600 + num(14, 16)? * 60 + num(17, 19)?).ok()
+}
+
 pub struct SideQuestion {
     pub question: String,
     pub answer: Option<String>,
@@ -161,6 +208,12 @@ pub struct Session {
     pub busy_since: Option<Instant>,
     pub cwd: PathBuf,
     pub unseen: bool,
+    /// When it last stopped to wait for the user.
+    pub waiting_since: Option<Instant>,
+    /// Tokens in the conversation, and how many fit.
+    pub context: Option<(u64, u64)>,
+    /// The plan's allowances, as of the last `ask_limits`.
+    pub limits: Option<Vec<Limit>>,
     pub commands: Vec<CommandInfo>,
     pub models: Vec<ModelInfo>,
     pub agents: Vec<String>,
@@ -230,6 +283,9 @@ impl Session {
             busy_since: None,
             cwd: cwd.to_path_buf(),
             unseen: false,
+            waiting_since: None,
+            context: None,
+            limits: None,
             commands: Vec::new(),
             models: Vec::new(),
             agents: Vec::new(),
@@ -528,6 +584,13 @@ impl Session {
                 self.suggestion = None;
                 self.mark_remote_turn();
                 self.live_text.clear();
+                if let (Some((used, _)), Some(usage)) = (self.context.as_mut(), v.pointer("/message/usage")) {
+                    let parts = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"];
+                    let total: u64 = parts.iter().filter_map(|k| usage.get(k)?.as_u64()).sum();
+                    if total > 0 {
+                        *used = total;
+                    }
+                }
                 self.on_assistant(&v, false);
             }
             Some("user") => self.on_user(&v, false),
@@ -536,6 +599,8 @@ impl Session {
                 self.status = Status::Idle;
                 self.busy_since = None;
                 self.unseen = true;
+                self.waiting_since = Some(Instant::now());
+                self.ask_context();
                 if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                     let msg = v.get("result").and_then(Value::as_str).unwrap_or("error");
                     self.entries.push(Entry::Error(msg.to_string()));
@@ -792,6 +857,16 @@ impl Session {
         self.write_line(&json!({"type": "control_request", "request_id": request_id, "request": request}));
     }
 
+    /// How full the conversation is. Claude Code works it out itself, without a turn.
+    fn ask_context(&mut self) {
+        self.control_as("context", json!({"subtype": "get_context_usage", "detail": "summary"}));
+    }
+
+    /// How much of the plan is used; the answer lands in `limits`.
+    pub fn ask_limits(&mut self) {
+        self.control_as("limits", json!({"subtype": "get_usage", "skip_behaviors": true}));
+    }
+
     pub fn ask_side(&mut self, question: String) {
         let history: Vec<Value> = self
             .side
@@ -846,6 +921,15 @@ impl Session {
             "type": "control_response",
             "response": {"subtype": "success", "request_id": req.request_id, "response": response}
         }));
+    }
+
+    /// Answer the single question Claude is asking.
+    pub fn answer_question(&mut self, answer: &str) {
+        let Some(req) = self.pending.front() else { return };
+        let mut input = req.input.clone();
+        let question = input.pointer("/questions/0/question").and_then(Value::as_str).unwrap_or_default().to_string();
+        input["answers"] = json!({ question: answer });
+        self.answer_permission(true, Some(input), false, "");
     }
 
     pub fn set_permission_mode(&mut self, mode: &str) {
@@ -934,6 +1018,9 @@ impl Session {
         let id = v.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let req = &v["request"];
         if req.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
+            if self.pending.is_empty() {
+                self.waiting_since = Some(Instant::now());
+            }
             self.pending.push_back(PermissionRequest {
                 request_id: id,
                 tool_name: req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string(),
@@ -973,6 +1060,17 @@ impl Session {
             if let Some(e) = error {
                 self.entries.push(Entry::Error(e));
             }
+            return;
+        }
+        if request_id == "context" {
+            let count = |key: &str| r.pointer(key).and_then(Value::as_u64);
+            if let (Some(used), Some(max)) = (count("/response/totalTokens"), count("/response/maxTokens")) {
+                self.context = Some((used, max));
+            }
+            return;
+        }
+        if request_id == "limits" {
+            self.limits = r.get("response").map(Limit::read);
             return;
         }
         if request_id == "mcp_status" {
@@ -1017,6 +1115,7 @@ impl Session {
         if r.get("request_id").and_then(Value::as_str) != Some("init") {
             return;
         }
+        self.ask_context();
         let r = &r["response"];
         if let Some(cmds) = r.get("commands").and_then(Value::as_array) {
             self.commands = cmds
@@ -1100,39 +1199,71 @@ pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".claude").join("projects").join(slug))
 }
 
-pub fn list_sessions(cwd: &Path, limit: usize) -> Vec<PastSession> {
+/// The newest conversations of every project, with the folder each belongs to.
+pub fn recent_everywhere(limit: usize) -> Vec<(PathBuf, PastSession)> {
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return Vec::new() };
+    let mut files: Vec<_> = projects.flatten().flat_map(|d| transcripts(&d.path())).collect();
+    files.sort_by_key(|(_, m)| std::cmp::Reverse(m.modified().ok()));
+    // Other tools run one-off prompts in the temp folder; nobody wants to go back to those.
+    let temp = std::env::temp_dir().canonicalize().ok();
+    files
+        .iter()
+        .filter_map(|(path, meta)| {
+            let cwd = transcript_folder(path).filter(|d| d.is_dir())?;
+            if temp.as_ref().is_some_and(|t| cwd.canonicalize().is_ok_and(|c| c.starts_with(t))) {
+                return None;
+            }
+            Some((cwd, parse_cached(path, meta)?))
+        })
+        .take(limit)
+        .collect()
+}
+
+/// The folder a conversation was held in, which is on most of its lines.
+fn transcript_folder(path: &Path) -> Option<PathBuf> {
+    let reader = BufReader::new(std::fs::File::open(path).ok()?);
+    reader.lines().take(40).map_while(Result::ok).filter(|l| l.contains("\"cwd\"")).find_map(|l| {
+        let v: Value = serde_json::from_str(&l).ok()?;
+        Some(PathBuf::from(v.get("cwd")?.as_str()?))
+    })
+}
+
+fn transcripts(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "jsonl")).filter_map(|e| Some((e.path(), e.metadata().ok()?))).collect()
+}
+
+/// `parse_session_file`, remembered until the file changes.
+fn parse_cached(path: &Path, meta: &std::fs::Metadata) -> Option<PastSession> {
     type Parsed = HashMap<PathBuf, (std::time::SystemTime, u64, Option<PastSession>)>;
     static PARSED: std::sync::Mutex<Option<Parsed>> = std::sync::Mutex::new(None);
+    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let cached = PARSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(path)
+        .filter(|(m, len, _)| *m == modified && *len == meta.len())
+        .map(|(_, _, s)| s.clone());
+    if let Some(s) = cached {
+        return s;
+    }
+    let s = parse_session_file(path, meta);
+    PARSED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (modified, meta.len(), s.clone()));
+    s
+}
+
+pub fn list_sessions(cwd: &Path, limit: usize) -> Vec<PastSession> {
     let Some(dir) = project_dir(cwd) else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut files: Vec<(PathBuf, std::fs::Metadata)> = rd
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
-        .collect();
+    let mut files = transcripts(&dir);
     files.sort_by_key(|(_, m)| std::cmp::Reverse(m.modified().ok()));
     let mut out = Vec::new();
     for (path, meta) in files {
         if out.len() >= limit {
             break;
         }
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let cached = PARSED
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .get(&path)
-            .filter(|(m, len, _)| *m == modified && *len == meta.len())
-            .map(|(_, _, s)| s.clone());
-        let parsed = match cached {
-            Some(s) => s,
-            None => {
-                let s = parse_session_file(&path, &meta);
-                PARSED.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.clone(), (modified, meta.len(), s.clone()));
-                s
-            }
-        };
-        if let Some(s) = parsed {
+        if let Some(s) = parse_cached(&path, &meta) {
             out.push(s);
         }
     }
@@ -1201,7 +1332,7 @@ fn parse_session_file(path: &Path, meta: &std::fs::Metadata) -> Option<PastSessi
 pub fn transcript_exists(id: &str) -> bool {
     static SEEN: std::sync::Mutex<Option<HashMap<String, (bool, Instant)>>> = std::sync::Mutex::new(None);
     const MISS_TTL: Duration = Duration::from_secs(5);
-    let mut seen = SEEN.lock().unwrap();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(HashMap::new);
     if let Some(&(found, at)) = seen.get(id) {
         if found || at.elapsed() < MISS_TTL {
@@ -1424,33 +1555,49 @@ pub fn stop_children_on_signal() {
 fn spawn_history_reader(id: String, cwd: PathBuf, tx: Sender<Incoming>, ctx: egui::Context) {
     std::thread::spawn(move || {
         let mut built = Session::blank(&cwd, None, &ctx);
-        for v in read_history(&id) {
-            match v.get("type").and_then(Value::as_str) {
-                Some("user") => built.on_user(&v, true),
-                Some("assistant") => built.on_assistant(&v, true),
-                _ => {}
-            }
-        }
+        read_history(&id, |v| match v.get("type").and_then(Value::as_str) {
+            Some("user") => built.on_user(v, true),
+            Some("assistant") => built.on_assistant(v, true),
+            _ => {}
+        });
         let history = History { entries: std::mem::take(&mut built.entries), tool_index: std::mem::take(&mut built.tool_index), user_marks: std::mem::take(&mut built.user_marks) };
         let _ = tx.send(Incoming::History(history));
         ctx.request_repaint();
     });
 }
 
-fn read_history(id: &str) -> Vec<Value> {
-    let Some(home) = dirs::home_dir() else { return Vec::new() };
-    let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return Vec::new() };
+/// A conversation from disk with no Claude behind it, for measuring how it draws.
+#[cfg(test)]
+pub(crate) fn load_for_test(id: &str, ctx: &egui::Context) -> Session {
+    let mut built = Session::blank(Path::new("."), None, ctx);
+    read_history(id, |v| match v.get("type").and_then(Value::as_str) {
+        Some("user") => built.on_user(v, true),
+        Some("assistant") => built.on_assistant(v, true),
+        _ => {}
+    });
+    built
+}
+
+/// Go through an earlier conversation one line at a time: the file can be hundreds of megabytes,
+/// most of it pictures, so it is never held in memory whole.
+fn read_history(id: &str, mut each: impl FnMut(&Value)) {
+    let Some(home) = dirs::home_dir() else { return };
+    let Ok(projects) = std::fs::read_dir(home.join(".claude").join("projects")) else { return };
     for dir in projects.flatten() {
-        let Ok(text) = std::fs::read_to_string(dir.path().join(format!("{id}.jsonl"))) else { continue };
-        return text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|v| v.get("isSidechain").and_then(Value::as_bool) != Some(true))
-            .filter(|v| v.get("isMeta").and_then(Value::as_bool) != Some(true))
-            .filter(|v| matches!(v.get("type").and_then(Value::as_str), Some("user" | "assistant")))
-            .collect();
+        let Ok(file) = std::fs::File::open(dir.path().join(format!("{id}.jsonl"))) else { continue };
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                let on = |key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+                if !on("isSidechain") && !on("isMeta") {
+                    each(&v);
+                }
+            }
+            line.clear();
+        }
+        return;
     }
-    Vec::new()
 }
 
 fn spawn_reader<R: std::io::Read + Send + 'static>(
@@ -1500,5 +1647,27 @@ mod tests {
         for s in list.iter().take(8) {
             println!("{} | {} | {}", &s.id[..8], s.title, s.prompt.chars().take(80).collect::<String>());
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn the_plans_limits_are_read() {
+        assert_eq!(epoch("1970-01-02T00:00:01+00:00"), Some(86_401));
+        assert_eq!(epoch("2024-02-29T12:00:00Z"), Some(1_709_208_000));
+        assert_eq!(epoch("2026-12-20T21:59:59.641632+00:00"), Some(1_797_803_999));
+        assert_eq!(epoch(""), None);
+        let v = json!({"rate_limits": {"five_hour": null, "limits": [
+            {"kind": "weekly_all", "group": "weekly", "percent": 43, "resets_at": "1970-01-02T00:00:00+00:00", "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 83, "resets_at": null, "scope": {"model": {"display_name": "Fable"}}}]}});
+        let limits = Limit::read(&v);
+        assert_eq!(limits[0], Limit { label: "This week".into(), percent: 43.0, resets: Some(86_400) });
+        assert_eq!((limits[1].label.as_str(), limits[1].resets), ("Fable this week", None));
+        // Without the list, the two windows themselves.
+        let v = json!({"rate_limits": {"five_hour": {"utilization": 12.0, "resets_at": null}, "seven_day": null}});
+        assert_eq!(Limit::read(&v), vec![Limit { label: "5 hours".into(), percent: 12.0, resets: None }]);
     }
 }

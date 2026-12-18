@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod crash;
 #[cfg(windows)]
 mod dwrite;
 mod feed;
@@ -8,6 +9,8 @@ mod feed;
 mod finder;
 mod fonts;
 mod footer;
+mod home;
+mod repo;
 mod icons;
 mod instance;
 mod keys;
@@ -23,21 +26,27 @@ mod view;
 mod widgets;
 
 fn main() -> eframe::Result {
-    // Opened on a folder while already running: hand the folder to that window and leave.
-    let config = app::config_path();
-    let mut claimed = instance::claim(&config);
-    // Restarted into a new build: the old window still holds the lock until it has closed.
-    let waited = std::time::Instant::now();
-    while !claimed && update::restarted() && waited.elapsed().as_secs() < 15 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        claimed = instance::claim(&config);
+    if crash::run_watcher() {
+        return Ok(());
     }
-    if !claimed {
-        if let Some(folder) = instance::folder_arg() {
-            if instance::send(&config, &folder) {
-                return Ok(());
-            }
+    // Restarted into a new build: the old window still holds the lock until it has closed.
+    let taking_over = update::restarted() || crash::recovered();
+    let (config, claimed) = instance::open_state(taking_over);
+    app::use_config(config.clone());
+    // Already running: hand over the folder, or bring that window to the front, and leave. Two
+    // windows on one state file would save over each other.
+    if !claimed && !taking_over {
+        let handed = match instance::folder_arg() {
+            Some(folder) => instance::send(&config, &folder),
+            None => instance::show(&config),
+        };
+        if handed {
+            return Ok(());
         }
+    }
+    crash::install(&config);
+    if claimed {
+        crash::start_watcher(&config);
     }
     os::raise_gpu_priority();
     #[cfg(target_os = "macos")]
@@ -54,15 +63,25 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
-    eframe::run_native(
+    let state = config.clone();
+    let ended = eframe::run_native(
         "Coterminal",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            if let Some(gpu) = &cc.wgpu_render_state {
+                crash::survive_graphics_errors(&gpu.device, &state);
+            }
             egui_extras::install_image_loaders(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
             Ok(Box::new(app::App::new(&cc.egui_ctx)))
         }),
-    )
+    );
+    if let Err(e) = &ended {
+        crash::note(&crash::log_path(&config), &format!("the window stopped with an error: {e}"));
+        // The exit code of a crash, so that the app is started again.
+        std::process::exit(101);
+    }
+    ended
 }
 
 fn setup_style(ctx: &egui::Context) {

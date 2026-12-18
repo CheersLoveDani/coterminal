@@ -79,10 +79,11 @@ pub enum Action {
     PaneRight,
     PaneUp,
     PaneDown,
+    Home,
 }
 
 /// (id saved in the state file, label, default)
-pub const ACTIONS: [(&str, &str, Chord); 11] = [
+pub const ACTIONS: [(&str, &str, Chord); 12] = [
     ("split_pane", "Split pane", Chord::new(false, true, true, Key::D)),
     ("close_pane", "Close pane", Chord::new(true, true, false, Key::W)),
     ("zoom_pane", "Maximise / restore pane", Chord::new(false, true, true, Key::Z)),
@@ -94,6 +95,7 @@ pub const ACTIONS: [(&str, &str, Chord); 11] = [
     ("pane_right", "Focus pane to the right", Chord::new(false, false, true, Key::ArrowRight)),
     ("pane_up", "Focus pane above", Chord::new(false, false, true, Key::ArrowUp)),
     ("pane_down", "Focus pane below", Chord::new(false, false, true, Key::ArrowDown)),
+    ("home", "Home: every session at a glance", Chord::new(false, false, true, Key::H)),
 ];
 
 /// Defaults with the user's saved overrides applied.

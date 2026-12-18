@@ -1,4 +1,5 @@
 use crate::feed;
+use crate::home;
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
 use crate::icons;
 use crate::keys::{self, Action, Chord};
@@ -189,6 +190,15 @@ enum TabDrop {
 struct Config {
     tabs: Vec<TabConfig>,
     active: usize,
+    /// The home tab was showing, rather than `active`.
+    #[serde(default)]
+    home: bool,
+    /// Conversations pinned on the home tab, by session id.
+    #[serde(default)]
+    pins: Vec<String>,
+    /// The home tab groups by project rather than by status.
+    #[serde(default)]
+    home_by_tab: bool,
     /// Kept so older builds can still read the file; `launch` is what this build uses.
     claude_args: Vec<String>,
     #[serde(default)]
@@ -235,7 +245,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true, auto_update: true }
+        Self { tabs: Vec::new(), active: 0, home: false, pins: Vec::new(), home_by_tab: false, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true, auto_update: true }
     }
 }
 
@@ -262,13 +272,19 @@ fn rand_id() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0
 }
 
+static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Use this state file for the rest of the run. `instance::open_state` picks it.
+pub fn use_config(path: PathBuf) {
+    let _ = CONFIG.set(path);
+}
+
 pub fn config_path() -> PathBuf {
-    // CLAUDE_GRID_CONFIG is the name from before the app was renamed.
-    for var in ["COTERMINAL_CONFIG", "CLAUDE_GRID_CONFIG"] {
-        if let Some(p) = std::env::var_os(var) {
-            return PathBuf::from(p);
-        }
-    }
+    CONFIG.get().cloned().unwrap_or_else(default_state)
+}
+
+/// Where state is kept unless COTERMINAL_CONFIG names another file.
+pub fn default_state() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_default();
     let path = base.join("coterminal").join("state.json");
     // Carry settings over from the old name the first time.
@@ -294,6 +310,7 @@ struct Pane {
     heights: view::HeightCache,
     derived: Option<Derived>,
     seen_sends: u64,
+    follow: view::Follow,
 }
 
 struct Derived {
@@ -404,18 +421,18 @@ impl Tab {
         let stale = self.recent_at.is_none_or(|t| t.elapsed().as_secs() > 20);
         if stale {
             let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let keep = self.recent.as_ref().and_then(|r| r.lock().unwrap().clone());
-            *slot.lock().unwrap() = keep;
+            let keep = self.recent.as_ref().and_then(|r| r.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = keep;
             let (cwd, ctx, s2) = (self.cfg.cwd.clone(), ctx.clone(), slot.clone());
             std::thread::spawn(move || {
                 let list = crate::session::list_sessions(&cwd, 30);
-                *s2.lock().unwrap() = Some(list);
+                *s2.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
                 ctx.request_repaint();
             });
             self.recent = Some(slot);
             self.recent_at = Some(std::time::Instant::now());
         }
-        self.recent.as_ref()?.lock().unwrap().clone()
+        self.recent.as_ref()?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn busy(&self) -> bool {
@@ -442,6 +459,89 @@ enum Attn {
     Done,
     /// Claude is blocked on a permission, plan or question.
     Input,
+}
+
+/// Minimise, maximise and close, at the right of the title bar.
+const WINDOW_BUTTONS: f32 = 46.0 * 3.0;
+/// Bare title bar always left over, to drag the window by.
+const TITLE_GRIP: f32 = 48.0;
+/// The home tab at the far left, with the gap after it.
+const HOME_TAB: f32 = 44.0;
+/// A tab is never narrower than this; after that the strip scrolls.
+const MIN_TAB: f32 = 72.0;
+
+/// Fit tabs that would like to be `wanted` wide into `room`: the widest give way first. Also
+/// whether they still don't fit, so that the strip has to scroll.
+/// The active one keeps enough to read its name, if the others can spare it.
+fn fit_tabs(wanted: &[f32], active: Option<usize>, room: f32) -> (Vec<f32>, bool) {
+    const GAP: f32 = 2.0;
+    let room = room - GAP * wanted.len() as f32;
+    if wanted.iter().sum::<f32>() <= room {
+        return (wanted.to_vec(), false);
+    }
+    let Some(a) = active.filter(|a| *a < wanted.len()) else { return shrink_tabs(wanted, room) };
+    let keep = wanted[a].min(180.0).min(room * 0.6).max(MIN_TAB);
+    let (even, scroll) = shrink_tabs(wanted, room);
+    if even[a] >= keep {
+        return (even, scroll);
+    }
+    let mut others = wanted.to_vec();
+    others.remove(a);
+    let (mut widths, scroll) = shrink_tabs(&others, room - keep);
+    widths.insert(a, keep);
+    (widths, scroll)
+}
+
+fn shrink_tabs(wanted: &[f32], room: f32) -> (Vec<f32>, bool) {
+    let mut sorted = wanted.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let (mut left, mut cap) = (room, 0.0);
+    for (k, w) in sorted.iter().enumerate() {
+        cap = left / (sorted.len() - k) as f32;
+        if *w > cap {
+            break;
+        }
+        left -= w;
+    }
+    let cap = cap.floor();
+    (wanted.iter().map(|w| w.min(cap.max(MIN_TAB))).collect(), cap < MIN_TAB)
+}
+
+/// The tab after (or before) `at` in the strip, where `None` is the home tab at its start.
+fn step_tab(docked: &[usize], at: Option<usize>, next: bool) -> Option<usize> {
+    let n = docked.len() + 1;
+    let at = at.and_then(|a| docked.iter().position(|d| *d == a)).map_or(0, |k| k + 1);
+    let to = if next { (at + 1) % n } else { (at + n - 1) % n };
+    to.checked_sub(1).map(|k| docked[k])
+}
+
+/// The home tab's button, drawn the way the theme draws its tabs. Returns whether it was clicked.
+fn home_tab(ui: &mut Ui, active: bool) -> bool {
+    let th = theme::cur();
+    let (rect, resp) = ui.allocate_exact_size(vec2(HOME_TAB - ui.spacing().item_spacing.x, th.tabs_h), Sense::click());
+    let on = theme::ease(ui.ctx().animate_bool_with_time(resp.id.with("active"), active, 0.2));
+    let hover = theme::ease(ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12));
+    let p = ui.painter();
+    let (shape, radius) = match th.tabs {
+        Tabs::Classic => (rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }),
+        Tabs::Pill => (rect.shrink2(vec2(3.0, 4.0)), CornerRadius::same(theme::round(10))),
+        Tabs::Underline => (rect.shrink2(vec2(2.0, 5.0)), CornerRadius::same(theme::round(6))),
+        Tabs::Square | Tabs::Rounded => (rect, CornerRadius::ZERO),
+    };
+    p.rect_filled(shape, radius, theme::alpha(Color32::WHITE, 0.07 * hover * (1.0 - on)));
+    if th.tabs != Tabs::Underline {
+        p.rect_filled(shape, radius, theme::alpha(theme::mix(th.pane_bg, Color32::WHITE, 0.12), on));
+    }
+    let line = match th.tabs {
+        Tabs::Underline => Some(Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 3.0), pos2(rect.right() - 8.0, rect.bottom()))),
+        Tabs::Square => Some(Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 2.0))),
+        _ => None,
+    };
+    if let Some(line) = line {
+        p.rect_filled(line, 0, theme::alpha(th.glow2, on));
+    }
+    crate::icons::home(p, rect.center(), theme::mix(theme::mix(th.dim, Color32::WHITE, 0.25 + 0.4 * hover), Color32::WHITE, on));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Home: every session at a glance ({})", keys::hint(Action::Home))).clicked()
 }
 
 fn attn_of(s: &Session) -> Attn {
@@ -481,6 +581,15 @@ enum LayoutCmd {
 pub struct App {
     tabs: Vec<Tab>,
     active: usize,
+    /// The main window shows the home tab. `active` is then the tab it goes back to.
+    home: bool,
+    home_state: home::State,
+    repos: crate::repo::Watch,
+    /// Conversations of every project, for the home tab, and when they were looked up.
+    recent: std::sync::Arc<std::sync::Mutex<Vec<home::Recent>>>,
+    recent_at: Option<std::time::Instant>,
+    limits: Vec<crate::session::Limit>,
+    limits_at: Option<std::time::Instant>,
     launch: Launch,
     theme: usize,
     flash_taskbar: bool,
@@ -494,6 +603,10 @@ pub struct App {
     updater: crate::update::Updater,
     /// Panes (tab id, pane index) to reopen after restarting into a new build.
     reopen: Vec<(u64, usize)>,
+    /// Panes that were in the middle of a turn when the last run was cut short.
+    interrupted: Vec<(u64, usize)>,
+    /// What `state.live` says now.
+    live: Option<Vec<crate::crash::LivePane>>,
     /// Restart was clicked while Claudes were working; a second click within a few seconds goes ahead.
     restart_armed: Option<std::time::Instant>,
     restart_now: bool,
@@ -552,18 +665,47 @@ impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         let cfg: Config = std::fs::read_to_string(config_path())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| {
+                let parsed = serde_json::from_str(&s);
+                if parsed.is_err() {
+                    // It is about to be saved over: keep what could not be read.
+                    let _ = std::fs::write(config_path().with_extension("unreadable.json"), &s);
+                }
+                parsed.ok()
+            })
             .unwrap_or_default();
         let launch = cfg.launch.clone().unwrap_or_else(|| Launch::from_legacy(&cfg.claude_args));
         let theme = theme::index_of(&cfg.theme);
         theme::set(theme, ctx);
         let zoom = if cfg.zoom.is_finite() { cfg.zoom.clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end()) } else { default_zoom() };
         ctx.set_zoom_factor(zoom);
-        let tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
+        let mut tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
         let active = cfg.active.min(tabs.len().saturating_sub(1));
+        let mut reopen = crate::update::take_panes(&config_path());
+        let mut interrupted = Vec::new();
+        if reopen.is_empty() && !crate::crash::keep_closed() {
+            // The last run was cut short: pick up what was open in it.
+            for live in crate::crash::read_live(&config_path()) {
+                let Some(pane) = tabs.iter_mut().find(|t| t.cfg.id == live.tab).and_then(|t| t.panes.get_mut(live.pane)) else { continue };
+                if live.session.is_some() {
+                    pane.saved_id = live.session;
+                }
+                reopen.push((live.tab, live.pane));
+                if live.busy {
+                    interrupted.push((live.tab, live.pane));
+                }
+            }
+        }
         Self {
             tabs,
             active,
+            home: cfg.home,
+            home_state: home::State::new(cfg.pins, cfg.home_by_tab),
+            repos: Default::default(),
+            recent: Default::default(),
+            recent_at: None,
+            limits: Vec::new(),
+            limits_at: None,
             launch,
             theme,
             flash_taskbar: cfg.flash_taskbar,
@@ -575,7 +717,9 @@ impl App {
             auto_start: cfg.auto_start,
             auto_update: cfg.auto_update,
             updater: crate::update::Updater::start(ctx, cfg.auto_update),
-            reopen: crate::update::take_panes(&config_path()),
+            reopen,
+            interrupted,
+            live: None,
             restart_armed: None,
             restart_now: false,
             start_tab: None,
@@ -591,7 +735,7 @@ impl App {
             drop_tab: None,
             inbox: {
                 let inbox = crate::instance::watch(&config_path(), ctx);
-                inbox.lock().unwrap().extend(crate::instance::folder_arg());
+                inbox.lock().unwrap_or_else(|e| e.into_inner()).extend(crate::instance::folder_arg());
                 inbox
             },
             explorer_menu: None,
@@ -622,6 +766,44 @@ impl App {
 
     fn save(&mut self) {
         self.save_state(false);
+    }
+
+    /// Keep `state.live` in step with the panes that have Claude running, for the next run to
+    /// reopen if this one is cut short.
+    fn note_live(&mut self) {
+        let tabs = &self.tabs;
+        // Anything sent to a pane since, or closing it, settles the turn that was interrupted.
+        self.interrupted.retain(|(tab, pane)| {
+            tabs.iter().find(|t| t.cfg.id == *tab).and_then(|t| t.panes.get(*pane)?.session.as_ref()).is_some_and(|s| s.sends == 0 && s.status != Status::Exited)
+        });
+        let mut live = Vec::new();
+        for tab in tabs {
+            for (pane, p) in tab.panes.iter().enumerate() {
+                let Some(s) = p.session.as_ref().filter(|s| s.status != Status::Exited) else { continue };
+                let used = s.entries.iter().any(|e| matches!(e, Entry::User { .. }));
+                live.push(crate::crash::LivePane {
+                    tab: tab.cfg.id,
+                    pane,
+                    session: s.session_id.clone().filter(|_| used).or_else(|| p.saved_id.clone()),
+                    busy: s.status == Status::Busy || self.interrupted.contains(&(tab.cfg.id, pane)),
+                });
+            }
+        }
+        if self.live.as_ref() != Some(&live) {
+            crate::crash::write_live(&config_path(), &live);
+            // The tabs these panes are in have to be on disk as well.
+            self.dirty = true;
+            self.live = Some(live);
+        }
+    }
+
+    /// Ask the interrupted panes to carry on.
+    fn continue_interrupted(&mut self) {
+        for (tab, pane) in std::mem::take(&mut self.interrupted) {
+            if let Some(s) = self.tabs.iter_mut().find(|t| t.cfg.id == tab).and_then(|t| t.panes.get_mut(pane)?.session.as_mut()) {
+                s.send("You were interrupted part way through because the app closed unexpectedly. Check what was already done, then continue.".to_string(), Vec::new());
+            }
+        }
     }
 
     /// Close this window and open the build that is on disk now, with the same panes running.
@@ -665,6 +847,9 @@ impl App {
         let cfg = Config {
             tabs,
             active: self.active,
+            home: self.home,
+            pins: self.home_state.pins.clone(),
+            home_by_tab: self.home_state.by_tab,
             claude_args: self.launch.args(),
             launch: Some(self.launch.clone()),
             theme: theme::THEMES[self.theme].id.to_string(),
@@ -688,22 +873,23 @@ impl App {
         crate::session::set_in_front(ctx.input(|i| i.raw.viewports.values().any(|v| v.focused != Some(false))));
         // What each window is waiting on, and whether a pane in it finished just now. Key 0 is the main window.
         let mut windows: Vec<(u64, Attn, bool)> = vec![(0, Attn::None, false)];
+        let shown = (!self.home).then_some(self.active);
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
             let key = if tab.cfg.detached { tab.cfg.id } else { 0 };
             let (mut level, mut finished) = (Attn::None, false);
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(s) = pane.session.as_mut() else { continue };
-                s.set_visible((tab.cfg.detached || (!minimized && ti == self.active)) && tab.zoomed.is_none_or(|z| z == pi));
+                s.set_visible((tab.cfg.detached || (!minimized && shown == Some(ti))) && tab.zoomed.is_none_or(|z| z == pi));
                 let before = s.session_id.clone();
                 let was_unseen = s.unseen;
                 s.poll();
                 finished |= s.unseen && !was_unseen;
-                animate |= !s.pending.is_empty() || (theme::cur().glow && (ti == self.active || tab.cfg.detached) && s.status == Status::Busy);
+                animate |= !s.pending.is_empty() || (theme::cur().glow && (shown == Some(ti) || tab.cfg.detached) && s.status == Status::Busy);
                 if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
                     pane.saved_id = s.session_id.clone();
                     self.dirty = true;
                 }
-                if (ti == self.active || tab.cfg.detached) && pi == tab.focused {
+                if (shown == Some(ti) || tab.cfg.detached) && pi == tab.focused {
                     s.unseen = false;
                 }
                 level = level.max(attn_of(s));
@@ -824,6 +1010,11 @@ impl App {
         let next_attention = self.hit(ctx, Action::NextAttention);
         let split = self.hit(ctx, Action::SplitPane);
         let close_pane = self.hit(ctx, Action::ClosePane);
+        if self.hit(ctx, Action::Home) {
+            // From another window it always shows home; here it also goes back.
+            let here = self.tabs.get(self.active).is_none_or(|t| !t.cfg.detached);
+            self.show_home(!(here && self.home), ctx);
+        }
         if new_tab {
             self.add_tab();
         }
@@ -831,9 +1022,11 @@ impl App {
             return;
         }
         if next_attention {
-            self.jump_to_attention();
+            self.jump_to_attention(ctx);
         }
-        if split || close_pane {
+        // The rest of a tab's shortcuts do nothing while home covers it.
+        let home = self.home && !self.tabs[self.active].cfg.detached;
+        if (split || close_pane) && !home {
             let tab = &self.tabs[self.active];
             let (i, last, running) = (tab.focused, tab.panes.len() == 1, tab.panes[tab.focused].session.is_some());
             // Closing the only pane just ends its Claude; the pane itself stays.
@@ -843,9 +1036,23 @@ impl App {
             }
         }
         if let Some(d) = jump {
+            self.home = false;
             self.active = if d == 8 { self.tabs.len() - 1 } else { d.min(self.tabs.len() - 1) };
             self.focus_input = true;
             self.dirty = true;
+        }
+        let next = next || page_next;
+        let prev = prev || page_prev;
+        if next || prev {
+            let docked: Vec<usize> = (0..self.tabs.len()).filter(|i| !self.tabs[*i].cfg.detached).collect();
+            let to = step_tab(&docked, (!home).then_some(self.active), next);
+            self.home = to.is_none();
+            self.active = to.unwrap_or(self.active);
+            self.focus_input = true;
+            self.dirty = true;
+        }
+        if home || self.home && !self.tabs[self.active].cfg.detached {
+            return;
         }
         let tab = &mut self.tabs[self.active];
         if pane_next || pane_prev || pane_down || pane_up {
@@ -885,20 +1092,6 @@ impl App {
                 footer::cycle_mode(s);
             }
         }
-        let next = next || page_next;
-        let prev = prev || page_prev;
-        if next || prev {
-            let n = self.tabs.len();
-            for _ in 0..n {
-                self.active = if next { (self.active + 1) % n } else { (self.active + n - 1) % n };
-                if !self.tabs[self.active].cfg.detached {
-                    break;
-                }
-            }
-            self.focus_input = true;
-            self.dirty = true;
-        }
-
         let pasted: Vec<_> = ctx.input(|i| {
             i.events
                 .iter()
@@ -917,7 +1110,7 @@ impl App {
     }
 
     /// Focus the next pane that is blocked on input (or, failing that, finished and unseen), across tabs.
-    fn jump_to_attention(&mut self) {
+    fn jump_to_attention(&mut self, ctx: &egui::Context) {
         let Some(cur_tab) = self.tabs.get(self.active) else { return };
         let start = (self.active, cur_tab.focused);
         let mut order: Vec<(usize, usize)> = Vec::new();
@@ -925,19 +1118,209 @@ impl App {
             order.extend((0..tab.panes.len()).map(|pi| (ti, pi)));
         }
         let at = order.iter().position(|p| *p == start).unwrap_or(0);
-        let shift = (at + 1).min(order.len());
+        // On the home tab the pane underneath is not in view either, so it counts as well.
+        let shift = if self.home && !cur_tab.cfg.detached { at } else { (at + 1).min(order.len()) };
         order.rotate_left(shift);
         let level = |(ti, pi): (usize, usize)| self.tabs[ti].panes[pi].session.as_ref().map_or(Attn::None, attn_of);
         let target = order.iter().copied().find(|p| level(*p) == Attn::Input).or_else(|| order.iter().copied().find(|p| level(*p) == Attn::Done));
         if let Some((ti, pi)) = target {
+            self.show_pane(ti, pi, ctx);
+        }
+    }
+
+    /// Bring a pane to the front, in whichever window has it.
+    fn show_pane(&mut self, ti: usize, pi: usize, ctx: &egui::Context) {
+        let tab = &mut self.tabs[ti];
+        tab.focused = pi;
+        if tab.zoomed.is_some() {
+            tab.zoomed = Some(pi);
+        }
+        let window = if tab.cfg.detached {
+            detached_id(tab.cfg.id)
+        } else {
             self.active = ti;
-            let tab = &mut self.tabs[ti];
-            tab.focused = pi;
-            if tab.zoomed.is_some() {
-                tab.zoomed = Some(pi);
+            self.home = false;
+            egui::ViewportId::ROOT
+        };
+        self.bring_forward(window, ctx);
+        self.focus_input = true;
+        self.dirty = true;
+    }
+
+    /// Switch to another of our windows, unless it is the one in use.
+    fn bring_forward(&self, window: egui::ViewportId, ctx: &egui::Context) {
+        if window != ctx.viewport_id() {
+            ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn show_home(&mut self, on: bool, ctx: &egui::Context) {
+        self.home = on;
+        self.home_state.pick = None;
+        self.focus_input = true;
+        self.dirty = true;
+        self.bring_forward(egui::ViewportId::ROOT, ctx);
+    }
+
+    /// The home tab: a card for every Claude, and for every tab that has none open.
+    fn home_ui(&mut self, ui: &mut Ui) {
+        let area = ui.available_rect_before_wrap();
+        self.pane_rects.clear();
+        if self.tabs.is_empty() {
+            self.empty_state(ui, area);
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        // Nothing is looked up while the window is behind others.
+        let in_front = ctx.input(|i| i.viewport().focused != Some(false));
+        if in_front {
+            self.refresh_home(&ctx);
+        }
+        let mut cards = Vec::new();
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            let [r, g, b] = tab.cfg.color;
+            let repo = self.repos.get(&tab.cfg.cwd, in_front, &ctx);
+            let window = if tab.cfg.detached { " · in its own window" } else { "" };
+            let mut add = |pane: usize, place: String, card: home::Card| cards.push(home::Card { tab: ti, pane, tab_id: tab.cfg.id, tab_name: tab.cfg.name.clone(), tab_color: Color32::from_rgb(r, g, b), place, repo: repo.clone(), ..card });
+            for (pi, s) in tab.panes.iter().enumerate().filter_map(|(pi, p)| Some((pi, p.session.as_ref()?))) {
+                let pane = if tab.panes.len() > 1 { format!(" · {}", pane_label(pi)) } else { String::new() };
+                add(pi, format!("{}{pane}{window}", tab.cfg.name), home::card_of(s));
             }
-            self.focus_input = true;
-            self.dirty = true;
+            if tab.panes.iter().all(|p| p.session.is_none()) {
+                let detail = match tab.panes.iter().filter(|p| p.saved_id.is_some()).count() {
+                    0 => String::new(),
+                    1 => "1 conversation to resume".into(),
+                    n => format!("{n} conversations to resume"),
+                };
+                add(tab.focused, format!("{}{window}", tab.cfg.cwd.display()), home::Card { title: tab.cfg.name.clone(), detail, ..home::Card::empty(home::Kind::Closed) });
+            }
+        }
+        let keys = self.settings.is_none() && !self.prefs_open && self.file_view.is_none() && self.lightbox.is_none() && self.renaming.is_none();
+        let tabs: Vec<(u64, String)> = self.tabs.iter().map(|t| (t.cfg.id, t.cfg.name.clone())).collect();
+        // Open ones have a card already.
+        let open = |id: &String| self.tabs.iter().flat_map(|t| &t.panes).any(|p| p.session.as_ref().is_some_and(|s| s.session_id.as_ref() == Some(id)));
+        let recent: Vec<home::Recent> = self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| !open(&r.past.id)).cloned().collect();
+        let view = home::View { cards, tabs: &tabs, current: self.tabs[self.active].cfg.id, recent: &recent, limits: &self.limits, keys };
+        match home::ui(ui, &mut self.home_state, view) {
+            None => {}
+            Some(home::Action::Open { tab, pane }) => self.show_pane(tab, pane, &ctx),
+            Some(home::Action::Answer { tab, pane, request, choice }) => self.answer_from_home(tab, pane, &request, choice),
+            Some(home::Action::Reply { tab, pane, request, text }) => self.reply_from_home(tab, pane, request.as_deref(), text),
+            Some(home::Action::Start { tab_id, text }) => {
+                if let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == tab_id) {
+                    if let Some(s) = self.open_in(ti, None, &ctx).and_then(|pi| self.tabs[ti].panes[pi].session.as_mut()) {
+                        s.send(text.clone(), Vec::new());
+                        self.tabs[ti].cfg.history.push(text);
+                    }
+                }
+            }
+            Some(home::Action::Resume(recent)) => self.resume_from_home(recent, &ctx),
+            Some(home::Action::Browse(url)) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Some(home::Action::Save) => self.dirty = true,
+        }
+    }
+
+    /// Look up again what the home tab shows from outside the sessions, when it is old.
+    fn refresh_home(&mut self, ctx: &egui::Context) {
+        let old = |at: Option<std::time::Instant>, secs: u64| at.is_none_or(|t| t.elapsed().as_secs() >= secs);
+        if old(self.recent_at, 60) {
+            self.recent_at = Some(std::time::Instant::now());
+            let (slot, ctx) = (self.recent.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let found = crate::session::recent_everywhere(30).into_iter().map(|(cwd, past)| home::Recent { cwd, past }).collect();
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = found;
+                ctx.request_repaint();
+            });
+        }
+        let mut sessions = self.tabs.iter_mut().flat_map(|t| &mut t.panes).filter_map(|p| p.session.as_mut());
+        // One of them asks, for all: they share the account.
+        if old(self.limits_at, 300) {
+            if let Some(s) = sessions.find(|s| matches!(s.status, Status::Idle | Status::Busy)) {
+                s.ask_limits();
+                self.limits_at = Some(std::time::Instant::now());
+            }
+        } else if let Some(limits) = sessions.find_map(|s| s.limits.take()) {
+            self.limits = limits;
+        }
+    }
+
+    fn answer_from_home(&mut self, ti: usize, pi: usize, request: &str, choice: home::Choice) {
+        let Some(s) = self.tabs[ti].panes[pi].session.as_mut() else { return };
+        let Some(req) = s.pending.front().filter(|r| r.request_id == request) else { return };
+        match choice {
+            home::Choice::Option(n) => {
+                let Some(label) = req.input.pointer(&format!("/questions/0/options/{n}/label")).and_then(|l| l.as_str()).map(str::to_string) else { return };
+                s.answer_question(&label);
+            }
+            home::Choice::Allow => s.answer_permission(true, None, false, ""),
+            home::Choice::Always => s.answer_permission(true, None, true, ""),
+            home::Choice::Deny => s.answer_permission(false, None, false, footer::DENIED),
+        }
+        s.unseen = !s.pending.is_empty();
+        // What was typed for this request in the pane does not belong to the next one.
+        let inp = &mut self.tabs[ti].panes[pi].inp;
+        inp.card_sel = 0;
+        inp.card_text.clear();
+        inp.q_answers.clear();
+    }
+
+    fn reply_from_home(&mut self, ti: usize, pi: usize, request: Option<&str>, text: String) {
+        let Some(s) = self.tabs[ti].panes[pi].session.as_mut() else { return };
+        match request {
+            Some(id) if s.pending.front().is_some_and(|r| r.request_id == id) => {
+                s.answer_question(&text);
+                self.tabs[ti].panes[pi].inp.q_answers.clear();
+            }
+            // Answered elsewhere in the meantime: the words were for that question.
+            Some(_) => return,
+            None => {
+                s.send(text.clone(), Vec::new());
+                self.tabs[ti].cfg.history.push(text);
+                self.dirty = true;
+            }
+        }
+        if let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
+            s.unseen = !s.pending.is_empty();
+        }
+    }
+
+    /// Start Claude in a pane of a tab that has none, adding one if need be. Returns the pane.
+    fn open_in(&mut self, ti: usize, resume: Option<String>, ctx: &egui::Context) -> Option<usize> {
+        let tab = &mut self.tabs[ti];
+        let empty = |tab: &Tab, saved: bool| tab.panes.iter().position(|p| p.session.is_none() && (saved || p.saved_id.is_none()));
+        // A pane that still has a conversation to resume is used only when there is no other.
+        let pane = empty(tab, false).or_else(|| tab.split_pane(tab.focused, true).then_some(tab.focused)).or_else(|| empty(tab, true));
+        let Some(pi) = pane else {
+            self.show_pane(ti, self.tabs[ti].focused, ctx);
+            return None;
+        };
+        let was = std::mem::replace(&mut self.active, ti);
+        self.apply(pi, resume.map_or(PaneAction::Start { resume: false }, PaneAction::ResumeId), ctx);
+        self.active = was;
+        Some(pi)
+    }
+
+    /// Open an old conversation in its project's tab, making the tab if there is none.
+    fn resume_from_home(&mut self, recent: home::Recent, ctx: &egui::Context) {
+        let same = |t: &Tab| t.cfg.cwd.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&recent.cwd.to_string_lossy().replace('/', "\\"));
+        let ti = self.tabs.iter().position(same).unwrap_or_else(|| {
+            self.tabs.push(Tab::new(new_tab_config(&recent.cwd, self.tabs.len(), 1)));
+            self.tabs.len() - 1
+        });
+        // It may be the one a pane was going to resume anyway.
+        let saved = self.tabs[ti].panes.iter().position(|p| p.session.is_none() && p.saved_id.as_ref() == Some(&recent.past.id));
+        let pane = match saved {
+            Some(pi) => {
+                let was = std::mem::replace(&mut self.active, ti);
+                self.apply(pi, PaneAction::Start { resume: true }, ctx);
+                self.active = was;
+                Some(pi)
+            }
+            None => self.open_in(ti, Some(recent.past.id), ctx),
+        };
+        if let Some(pi) = pane {
+            self.show_pane(ti, pi, ctx);
         }
     }
 
@@ -946,7 +1329,8 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        // There is no pane to drop on while the home tab is showing.
+        let Some(tab) = self.tabs.get_mut(self.active).filter(|_| !pane_rects.is_empty()) else { return };
         let target = pos
             .and_then(|p| pane_rects.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
             .unwrap_or(tab.focused);
@@ -971,12 +1355,36 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
+        // The controls and window buttons always fit; the tabs share what is left.
+        let th = theme::cur();
+        let bar_w = ui.available_width();
+        let names: Vec<(usize, f32)> = (self.tabs.iter().enumerate())
+            .filter(|(_, t)| !t.cfg.detached)
+            .map(|(i, t)| {
+                let font = if th.glow { theme::ui_bold(13.0) } else { FontId::proportional(12.5) };
+                let text = ui.painter().layout_no_wrap(format!("{} {}", i + 1, t.cfg.name), font, Color32::WHITE).size().x;
+                (i, if th.glow { (text + 78.0).max(140.0) } else { (text + 60.0).max(150.0) })
+            })
+            .collect();
+        let waiting = self.highlight_attention && self.tabs.iter().flat_map(|t| &t.panes).filter_map(|p| p.session.as_ref()).any(|s| attn_of(s) != Attn::None);
+        let pills = if waiting { 130.0 } else { 0.0 } + if self.interrupted.is_empty() { 0.0 } else { 190.0 } + if self.updater.ready().is_some() { 230.0 } else { 0.0 };
+        let wanted: f32 = names.iter().map(|(_, w)| w + 2.0).sum();
+        // Short of room: say less in the buttons before squeezing the tabs.
+        let compact = wanted + HOME_TAB + 190.0 + pills + WINDOW_BUTTONS + TITLE_GRIP > bar_w;
+        // With very little room, the split button goes too: it is also in the layout menu.
+        let tiny = bar_w < 520.0;
+        let controls_id = egui::Id::unique("tab_bar_controls");
+        let controls_w = ui.data(|d| d.get_temp::<f32>(controls_id)).unwrap_or(190.0);
+        let strip_w = (bar_w - HOME_TAB - controls_w - WINDOW_BUTTONS - TITLE_GRIP).max(MIN_TAB);
+        let (tab_w, strip_full) = fit_tabs(&names.iter().map(|n| n.1).collect::<Vec<_>>(), names.iter().position(|n| n.0 == self.active && !self.home), strip_w);
+        let widths: std::collections::HashMap<usize, f32> = names.iter().zip(tab_w).map(|((i, _), w)| (*i, w)).collect();
         let mut close = None;
         let mut select = None;
         let mut change_dir = None;
         let mut add = false;
         let mut layout_cmd = None;
         let mut jump_attention = false;
+        let mut go_home = false;
         let dragging_pane = self.drag.is_some() && self.tabs.get(self.active).is_some_and(|t| t.cfg.id == self.drag_tab);
         let src_cwd = self.tabs.get(self.active).map(|t| t.cfg.cwd.clone());
         let docked = self.tabs.iter().filter(|t| !t.cfg.detached).count();
@@ -985,14 +1393,23 @@ impl App {
         let mut undock = None;
         let mut hint: Option<&str> = None;
         ui.horizontal(|ui| {
+            let full = ui.max_rect();
             ui.spacing_mut().item_spacing.x = if matches!(theme::cur().tabs, Tabs::Classic | Tabs::Pill) { 2.0 } else { 0.0 };
+            // Bring the active tab into view when it changes, or when the room for it does.
+            let shown_id = egui::Id::unique("tab_shown");
+            go_home = home_tab(ui, self.home);
+            let shown = (self.active, widths.len(), strip_w.round() as i32);
+            let reveal = strip_full && ui.data(|d| d.get_temp(shown_id)) != Some(shown);
+            ui.data_mut(|d| d.insert_temp(shown_id, shown));
+            let mut strip = |ui: &mut Ui| {
+            let pointer = pointer.filter(|p| !strip_full || ui.clip_rect().x_range().contains(p.x));
             for (i, tab) in self.tabs.iter_mut().enumerate() {
-                let active = i == self.active;
+                let active = i == self.active && !self.home;
                 if tab.cfg.detached {
                     continue;
                 }
                 if let Some((ri, buf)) = self.renaming.as_mut().filter(|(ri, _)| *ri == i) {
-                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(140.0));
+                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(140.0_f32.min(strip_w - 10.0)));
                     r.request_focus();
                     if r.lost_focus() {
                         if !buf.trim().is_empty() {
@@ -1009,9 +1426,18 @@ impl App {
                 let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
                 let th = theme::cur();
-                let galley = if th.glow { ui.painter().layout_no_wrap(label, theme::ui_bold(13.0), Color32::PLACEHOLDER) } else { ui.painter().layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE) };
-                let width = if th.glow { (galley.size().x + 78.0).max(140.0) } else { (galley.size().x + 60.0).max(150.0) };
+                let width = widths.get(&i).copied().unwrap_or(150.0);
+                // A narrow tab has no room for both its name and a close button.
+                let closable = width >= 96.0 || active;
+                let (font, color, before) = if th.glow { (theme::ui_bold(13.0), Color32::PLACEHOLDER, 33.0) } else { (FontId::proportional(12.5), Color32::WHITE, 24.0) };
+                let mut job = egui::text::LayoutJob::simple_singleline(label, font, color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((width - before - if closable { 26.0 } else { 8.0 }).max(8.0));
+                let galley = ui.painter().layout_job(job);
                 let (rect, resp) = ui.allocate_exact_size(vec2(width, th.tabs_h), Sense::click_and_drag());
+                if active && reveal {
+                    // Clear of the faded ends.
+                    ui.scroll_to_rect(rect.expand2(vec2(24.0, 0.0)), None);
+                }
                 let over_tab = ui.rect_contains_pointer(rect);
                 let t_act = theme::ease(ui.ctx().animate_bool_with_time(resp.id.with("active"), active, 0.2));
                 let t_hov = theme::ease(ui.ctx().animate_bool_with_time(resp.id.with("hover"), over_tab, 0.12));
@@ -1101,13 +1527,13 @@ impl App {
                 let text_color = if th.glow { theme::mix(theme::mix(th.dim, Color32::WHITE, 0.05 + 0.4 * t_hov), Color32::WHITE, t_act) } else { Color32::WHITE };
                 ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, text_color);
                 let x_rect = Rect::from_center_size(pos2(rect.right() - if th.glow { 20.0 } else { 14.0 }, rect.center().y), Vec2::splat(18.0));
-                let x_resp = ui.interact(x_rect, ui.scope_id().with(("close", tab.cfg.id)), Sense::click());
-                if x_resp.hovered() {
+                let x_resp = if closable { ui.interact(x_rect, ui.scope_id().with(("close", tab.cfg.id)), Sense::click()) } else { resp.clone() };
+                if closable && x_resp.hovered() {
                     ui.painter().rect_filled(x_rect, if th.glow { 6 } else { 3 }, Color32::from_white_alpha(30));
                 }
-                let x_alpha = if th.glow { (0.35 * t_act).max(t_hov * 0.9) } else { 1.0 };
+                let x_alpha = if !closable { 0.0 } else if th.glow { (0.35 * t_act).max(t_hov * 0.9) } else { 1.0 };
                 ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(15.0), theme::alpha(Color32::WHITE, x_alpha));
-                if x_resp.clicked() {
+                if closable && x_resp.clicked() {
                     close = Some(i);
                 } else if resp.double_clicked() {
                     self.renaming = Some((i, tab.cfg.name.clone()));
@@ -1122,7 +1548,7 @@ impl App {
                         undock = Some(i);
                     }
                 }
-                resp.on_hover_text(tab.cfg.cwd.display().to_string()).context_menu(|ui| {
+                resp.on_hover_text(format!("{}\n{}", tab.cfg.name, tab.cfg.cwd.display())).context_menu(|ui| {
                     widgets::ui_text(ui);
                     if ui.button("Tab settings…").clicked() {
                         self.settings = Some((i, tab.cfg.clone()));
@@ -1158,6 +1584,30 @@ impl App {
                     }
                 });
             }
+            };
+            if strip_full {
+                let left = ui.cursor().left();
+                ui.style_mut().always_scroll_the_only_direction = true;
+                let out = egui::ScrollArea::horizontal()
+                    .id_salt("tab_strip")
+                    .max_width(strip_w)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| ui.horizontal(strip));
+                // Fade the side that has more tabs.
+                let view = Rect::from_min_size(pos2(left, full.top()), vec2(strip_w, th.tabs_h));
+                let (solid, clear) = (th.titlebar, theme::alpha(th.titlebar, 0.0));
+                let offset = out.state.clamped_offset().x;
+                if offset > 1.0 {
+                    theme::gradient(ui.painter(), view.with_max_x(view.left() + 22.0), solid, clear, solid, clear);
+                }
+                if offset + strip_w < out.content_size.x - 1.0 {
+                    theme::gradient(ui.painter(), view.with_min_x(view.right() - 22.0), clear, solid, clear, solid);
+                }
+            } else {
+                strip(ui);
+            }
+            let controls_from = ui.cursor().left();
             ui.add_space(4.0);
             if widgets::tool_button(ui, Glyph::Plus, None, true).on_hover_text(format!("New tab ({})", keys::hint(Action::NewTab))).clicked() {
                 add = true;
@@ -1165,7 +1615,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let (sep, _) = ui.allocate_exact_size(vec2(11.0, 16.0), Sense::hover());
             ui.painter().line_segment([sep.center_top(), sep.center_bottom()], Stroke::new(1.0, theme::mix(theme::cur().border, Color32::WHITE, 0.08)));
-            if let Some(tab) = self.tabs.get(self.active) {
+            if let Some(tab) = self.tabs.get(self.active).filter(|_| !self.home) {
                 let count = tab.panes.len();
                 let menu = widgets::tool_button(ui, Glyph::Grid, Some(&count.to_string()), true).on_hover_text("Panes and layout");
                 egui::Popup::menu(&menu).show(|ui| {
@@ -1197,7 +1647,7 @@ impl App {
                     ui.separator();
                     ui.label(RichText::new("Drag a pane by its header (or ⠿) to move it.\nDrag the gaps between panes to resize;\ndouble-click a gap to even it out.").small().color(dim()));
                 });
-                if widgets::tool_button(ui, Glyph::Split, None, count < layout::MAX_PANES).on_hover_text(format!("Split the focused pane ({})", keys::hint(Action::SplitPane))).clicked() {
+                if !tiny && widgets::tool_button(ui, Glyph::Split, None, count < layout::MAX_PANES).on_hover_text(format!("Split the focused pane ({})", keys::hint(Action::SplitPane))).clicked() {
                     layout_cmd = Some(LayoutCmd::Split);
                 }
             }
@@ -1218,26 +1668,47 @@ impl App {
             if self.highlight_attention && blocked + finished > 0 {
                 let th = theme::cur();
                 let (text, color) = if blocked > 0 {
-                    (format!("● {blocked} need{} input", if blocked == 1 { "s" } else { "" }), theme::mix(th.attention, Color32::WHITE, 0.35 * pulse(ui.ctx())))
+                    (if compact { format!("● {blocked}") } else { format!("● {blocked} need{} input", if blocked == 1 { "s" } else { "" }) }, theme::mix(th.attention, Color32::WHITE, 0.35 * pulse(ui.ctx())))
                 } else {
-                    (format!("● {finished} finished"), th.green)
+                    (if compact { format!("● {finished}") } else { format!("● {finished} finished") }, th.green)
                 };
-                if ui.add(egui::Button::new(RichText::new(text).font(theme::ui_bold(12.5)).color(color)).frame(false)).on_hover_text(format!("Jump to the next one ({})", keys::hint(Action::NextAttention))).clicked() {
+                let what = if blocked > 0 { "waiting for your input" } else { "finished" };
+                if ui.add(egui::Button::new(RichText::new(text).font(theme::ui_bold(12.5)).color(color)).frame(false)).on_hover_text(format!("{} {what}. Jump to the next one ({})", if blocked > 0 { blocked } else { finished }, keys::hint(Action::NextAttention))).clicked() {
                     jump_attention = true;
+                }
+            }
+            if !self.interrupted.is_empty() {
+                let color = theme::cur().attention;
+                let button = egui::Button::new(RichText::new(format!("Continue {}{}", self.interrupted.len(), if compact { "" } else { " interrupted" })).font(theme::ui_bold(12.5)).color(color))
+                    .fill(theme::alpha(color, 0.16))
+                    .stroke(Stroke::new(1.0, theme::alpha(color, 0.7)))
+                    .corner_radius(10);
+                let tip = "Coterminal closed unexpectedly while these were working. Their conversations are open again; click to ask each one to carry on.";
+                if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                    self.continue_interrupted();
                 }
             }
             if let Some(ready) = self.updater.ready() {
                 let working = self.tabs.iter().flat_map(|t| &t.panes).filter(|p| p.session.as_ref().is_some_and(|s| s.status == Status::Busy)).count();
                 let armed = self.restart_armed.is_some_and(|t| t.elapsed().as_secs() < 5);
                 let th = theme::cur();
-                let what = ready.version.map_or("New build".to_string(), |v| format!("v{v}"));
-                let (text, color) = if armed {
-                    (format!("Interrupt {working} working and restart?"), th.attention)
+                let what = ready.version.map_or("the new build".to_string(), |v| format!("v{v}"));
+                let (text, color) = if armed && compact {
+                    (format!("Interrupt {working}?"), th.attention)
+                } else if compact {
+                    ("Restart".to_string(), th.info)
+                } else if armed {
+                    (format!("Click again: interrupt {working} working and restart"), th.attention)
                 } else {
-                    (format!("{what} ready · restart"), th.info)
+                    (format!("Restart to use {what}"), th.info)
                 };
-                let tip = "Restart into the new version. Every pane reopens on its conversation; a Claude that is mid-turn is interrupted.";
-                if ui.add(egui::Button::new(RichText::new(text).font(theme::ui_bold(12.5)).color(color)).frame(false)).on_hover_text(tip).clicked() {
+                let tip = "Restart to use the new version. Every pane reopens on its conversation; a Claude that is mid-turn is interrupted.";
+                // A filled pill, so it reads as something to press rather than as a status note.
+                let button = egui::Button::new(RichText::new(text).font(theme::ui_bold(12.5)).color(color))
+                    .fill(theme::alpha(color, 0.16))
+                    .stroke(Stroke::new(1.0, theme::alpha(color, 0.7)))
+                    .corner_radius(10);
+                if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                     if working == 0 || armed {
                         self.restart_now = true;
                     } else {
@@ -1248,14 +1719,21 @@ impl App {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                 }
             }
-            let ctrl_w = 46.0 * 3.0;
+            let used = ui.cursor().left() - controls_from;
+            if (used - controls_w).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(controls_id, used));
+                ui.ctx().request_discard("tab bar controls changed width");
+                ui.ctx().request_repaint();
+            }
             let rest = ui.available_rect_before_wrap();
             let bar = ui.max_rect();
-            let drag_rect = Rect::from_min_max(pos2(rest.left(), bar.top()), pos2(rest.right() - ctrl_w, bar.bottom()));
+            // `full`, not `bar`: anything too wide would have pushed the end of `bar` off the window.
+            let buttons_from = full.right() - WINDOW_BUTTONS;
+            let drag_rect = Rect::from_min_max(pos2(rest.left().min(buttons_from), bar.top()), pos2(buttons_from, bar.bottom()));
             let drag = ui.interact(drag_rect, ui.scope_id().with("titlebar"), Sense::click_and_drag());
             if dragging_pane && pointer.is_some_and(|p| drag_rect.contains(p)) {
                 let th = theme::cur();
-                let slot = Rect::from_min_size(pos2(drag_rect.left() + 6.0, bar.top() + 5.0), vec2(150.0, bar.height() - 5.0));
+                let slot = Rect::from_min_size(pos2(drag_rect.left() + 6.0, bar.top() + 5.0), vec2(150.0_f32.min(drag_rect.width() - 8.0), bar.height() - 5.0));
                 ui.painter().rect_filled(slot, 0, theme::alpha(th.focus, 0.18));
                 ui.painter().rect_stroke(slot, 0, Stroke::new(2.0, th.focus), egui::StrokeKind::Inside);
                 ui.painter().text(slot.center(), Align2::CENTER_CENTER, "New tab", theme::ui_bold(12.5), Color32::WHITE);
@@ -1267,7 +1745,8 @@ impl App {
             } else if drag.drag_started() {
                 ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            let mut x = rest.right() - ctrl_w;
+            ui.painter().rect_filled(Rect::from_min_max(pos2(buttons_from, bar.top()), pos2(full.right(), bar.bottom())), 0, th.titlebar);
+            let mut x = buttons_from;
             let icons = [ChromeIcon::Minimise, if maximized { ChromeIcon::Restore } else { ChromeIcon::Maximise }, ChromeIcon::Close];
             for icon in icons {
                 let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + 46.0, bar.bottom()));
@@ -1307,7 +1786,10 @@ impl App {
             self.add_tab();
         }
         if jump_attention {
-            self.jump_to_attention();
+            self.jump_to_attention(ui.ctx());
+        }
+        if go_home {
+            self.show_home(true, ui.ctx());
         }
         if let (Some(LayoutCmd::Split), Some(tab)) = (&layout_cmd, self.tabs.get(self.active)) {
             let i = tab.focused;
@@ -1323,6 +1805,7 @@ impl App {
             self.dirty = true;
         }
         if let Some(i) = select {
+            self.home = false;
             self.active = i;
             self.focus_input = true;
             self.dirty = true;
@@ -1715,6 +2198,7 @@ impl App {
     fn dock(&mut self, id: u64) {
         if let Some(i) = self.tabs.iter().position(|t| t.cfg.id == id) {
             self.tabs[i].cfg.detached = false;
+            self.home = false;
             self.active = i;
             self.focus_input = true;
             self.dirty = true;
@@ -1953,11 +2437,16 @@ impl App {
         let mut title_drag = false;
         egui::Panel::top("detached_bar").frame(Frame::new().fill(th.titlebar).inner_margin(Margin { left: 10, right: 0, top: 0, bottom: 0 })).show(ui, |ui| {
             ui.horizontal(|ui| {
+                let full = ui.max_rect();
                 let tab = &self.tabs[index];
                 let [r, g, b] = tab.cfg.color;
                 let (dot, _) = ui.allocate_exact_size(vec2(12.0, th.tabs_h), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 3.5, Color32::from_rgb(r, g, b));
-                ui.label(RichText::new(&tab.cfg.name).font(theme::ui_bold(13.0)).color(Color32::WHITE));
+                let name = egui::Label::new(RichText::new(&tab.cfg.name).font(theme::ui_bold(13.0)).color(Color32::WHITE)).truncate();
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - WINDOW_BUTTONS - TITLE_GRIP - 130.0).max(20.0));
+                    ui.add(name);
+                });
                 ui.add_space(8.0);
                 if widgets::tool_button(ui, Glyph::Split, None, tab.panes.len() < layout::MAX_PANES).on_hover_text(format!("Split the focused pane ({})", keys::hint(Action::SplitPane))).clicked() {
                     split = true;
@@ -1968,10 +2457,10 @@ impl App {
                 if widgets::tool_button(ui, Glyph::Gear, None, true).on_hover_text("Settings").clicked() {
                     gear = true;
                 }
-                let ctrl_w = 46.0 * 3.0;
                 let rest = ui.available_rect_before_wrap();
                 let bar = ui.max_rect();
-                let drag_rect = Rect::from_min_max(pos2(rest.left(), bar.top()), pos2(rest.right() - ctrl_w, bar.bottom()));
+                let buttons_from = full.right() - WINDOW_BUTTONS;
+                let drag_rect = Rect::from_min_max(pos2(rest.left().min(buttons_from), bar.top()), pos2(buttons_from, bar.bottom()));
                 let drag = ui.interact(drag_rect, ui.scope_id().with("titlebar"), Sense::click_and_drag());
                 let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                 if drag.double_clicked() {
@@ -1980,7 +2469,7 @@ impl App {
                     ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     title_drag = true;
                 }
-                let mut x = rest.right() - ctrl_w;
+                let mut x = buttons_from;
                 for icon in [ChromeIcon::Minimise, if maximized { ChromeIcon::Restore } else { ChromeIcon::Maximise }, ChromeIcon::Close] {
                     let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + 46.0, bar.bottom()));
                     x += 46.0;
@@ -2032,6 +2521,7 @@ impl App {
         match self.tabs.iter().position(|t| same(&t.cfg.cwd, &dir)) {
             Some(i) if self.tabs[i].cfg.detached => ctx.send_viewport_cmd_to(detached_id(self.tabs[i].cfg.id), egui::ViewportCommand::Focus),
             Some(i) => {
+                self.home = false;
                 self.active = i;
                 self.dirty = true;
             }
@@ -2039,6 +2529,7 @@ impl App {
                 let cfg = new_tab_config(&dir, self.tabs.len(), self.default_panes);
                 self.start_tab = Some(cfg.id);
                 self.tabs.push(Tab::new(cfg));
+                self.home = false;
                 self.active = self.tabs.len() - 1;
                 self.dirty = true;
             }
@@ -2053,6 +2544,7 @@ impl App {
         let cfg = new_tab_config(&dir, self.tabs.len(), self.default_panes);
         self.start_tab = Some(cfg.id);
         self.tabs.push(Tab::new(cfg));
+        self.home = false;
         self.active = self.tabs.len() - 1;
         self.focus_input = true;
         self.dirty = true;
@@ -2404,6 +2896,7 @@ impl App {
                 pane.heights = view::HeightCache::default();
                 pane.derived = None;
                 pane.seen_sends = 0;
+                pane.follow = view::Follow::default();
                 tab.focused = i;
                 self.focus_input = true;
                 self.dirty = true;
@@ -2804,35 +3297,35 @@ impl App {
         let input_id = ui.scope_id().with(("input", tab_id, i));
         let fh_id = ui.scope_id().with(("footer_h", tab_id, i));
         let footer_h: f32 = ui.data(|d| d.get_temp(fh_id).unwrap_or(48.0));
-        let scroll_h = (inner.height() - footer_h - 6.0).max(40.0);
+        let (scroll_h, footer_rect) = footer::place(inner, footer_h);
         let verbose = pane.inp.verbose;
-        let scroll_down = pane.seen_sends != session.sends;
+        if pane.seen_sends != session.sends {
+            pane.follow.on = true;
+        }
         pane.seen_sends = session.sends;
-        let transcript = egui::ScrollArea::vertical()
+        if pane.jump.as_ref().is_some_and(|j| !j.scrolled) {
+            pane.follow.on = false;
+        }
+        let area = egui::ScrollArea::vertical()
             .id_salt(("scroll", tab_id, i))
             .max_height(scroll_h)
             .min_scrolled_height(scroll_h)
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(&mut ui, |ui| {
-                let above = view::transcript(ui, session, &mut pane.md, &mut self.lightbox, verbose, &mut pane.jump, &mut pane.heights);
-                ui.add_space(8.0);
-                if scroll_down {
-                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                    ui.ctx().request_repaint();
-                }
-                above
-            });
+            .auto_shrink([false, false]);
+        let transcript = view::follow_scroll(&mut ui, &mut pane.follow, area, |ui| {
+            let above = view::transcript(ui, session, &mut pane.md, &mut self.lightbox, verbose, &mut pane.jump, &mut pane.heights);
+            ui.add_space(8.0);
+            (above, pane.heights.take_shift())
+        });
         self.transcript_rects.push(transcript.inner_rect);
-        let at_bottom = transcript.state.clamped_offset().y + transcript.inner_rect.height() >= transcript.content_size.y - 4.0;
+        let at_bottom = pane.follow.on;
         pane.heights.at_bottom = at_bottom;
+        view::jump_to_latest(&mut ui, transcript.inner_rect, &mut pane.follow);
         if let Some(entry) = transcript.inner.filter(|_| !at_bottom) {
             if view::sticky_prompt(&mut ui, transcript.inner_rect, session, entry) {
                 pane.jump = Some(view::Jump { entry, at: std::time::Instant::now(), scrolled: false });
             }
         }
 
-        let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.top() + scroll_h + 6.0), inner.max);
         let mut fui = ui.new_child(UiBuilder::new().max_rect(footer_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         let fa = footer::footer(
             &mut fui,
@@ -3216,7 +3709,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.transcript_rects.clear();
-        let requests = std::mem::take(&mut *self.inbox.lock().unwrap());
+        let requests = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for dir in requests {
             self.open_folder(dir, &ctx);
         }
@@ -3233,7 +3726,7 @@ impl eframe::App for App {
         if !self.reopen.is_empty() {
             let (was, panes) = (self.active, std::mem::take(&mut self.reopen));
             for (tab_id, pane) in panes {
-                let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == tab_id) else { continue };
+                let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == tab_id && pane < t.panes.len()) else { continue };
                 let focused = self.tabs[ti].focused;
                 self.active = ti;
                 self.apply(pane, PaneAction::Start { resume: true }, &ctx);
@@ -3249,6 +3742,7 @@ impl eframe::App for App {
             self.cross = None;
         }
         if let Some(prompt) = self.autostart.take_if(|_| !self.tabs.is_empty()) {
+            self.home = false;
             self.apply(0, PaneAction::Start { resume: false }, &ctx);
             let tab = &mut self.tabs[self.active];
             if let Some(s) = tab.panes[0].session.as_mut() {
@@ -3270,6 +3764,7 @@ impl eframe::App for App {
         }
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         self.poll_sessions(&ctx, minimized);
+        self.note_live();
         self.detached_windows(&ctx);
         self.fix_active();
         self.main_active = self.active;
@@ -3312,6 +3807,10 @@ impl eframe::App for App {
                 }
                 let inner = full.shrink(th.margin);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+                if self.home {
+                    self.home_ui(&mut child);
+                    return Vec::new();
+                }
                 self.grid(&mut child)
             })
             .inner;
@@ -3334,6 +3833,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.save_state(true);
+        crate::crash::clear_live(&config_path());
         #[cfg(unix)]
         crate::session::kill_children();
     }
@@ -3353,7 +3853,7 @@ fn write_state(json: String, wait: bool) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, json);
+        let _ = crate::crash::write_whole(&path, json.as_bytes());
     };
     if wait {
         write();
@@ -3437,6 +3937,31 @@ mod tests {
 
     fn texts(ctx: &egui::Context) -> Vec<String> {
         ctx.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect())
+    }
+
+    #[test]
+    fn home_is_the_first_stop_when_switching_tabs() {
+        // Tab 1 is in a window of its own.
+        let docked = [0, 2, 3];
+        assert_eq!(step_tab(&docked, None, true), Some(0));
+        assert_eq!(step_tab(&docked, Some(0), true), Some(2));
+        assert_eq!(step_tab(&docked, Some(3), true), None);
+        assert_eq!(step_tab(&docked, Some(0), false), None);
+        assert_eq!(step_tab(&docked, None, false), Some(3));
+        assert_eq!(step_tab(&[], None, true), None);
+    }
+
+    #[test]
+    fn tabs_shrink_to_fit_then_scroll() {
+        assert_eq!(fit_tabs(&[150.0, 200.0], Some(0), 400.0), (vec![150.0, 200.0], false));
+        // The long one gives way first.
+        assert_eq!(fit_tabs(&[100.0, 300.0], None, 304.0), (vec![100.0, 200.0], false));
+        let (w, scroll) = fit_tabs(&[150.0; 6], Some(2), 620.0);
+        assert!(!scroll && w.iter().sum::<f32>() + 12.0 <= 620.0, "{w:?}");
+        assert!(w[2] == 150.0 && w[0] < 100.0, "the active one keeps its name: {w:?}");
+        let (w, scroll) = fit_tabs(&[150.0; 10], Some(9), 300.0);
+        assert!(scroll && w[0] == MIN_TAB && w[9] == 150.0, "{w:?}");
+        assert_eq!(fit_tabs(&[], None, 300.0), (vec![], false));
     }
 
     #[test]

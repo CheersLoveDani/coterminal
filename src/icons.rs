@@ -27,6 +27,18 @@ pub fn bubble(p: &Painter, c: Pos2, color: Color32) {
     p.line_segment([bl + vec2(2.0, 3.0), bl + vec2(6.0, 0.0)], s);
 }
 
+pub fn home(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(W, color);
+    let line = |points: &[(f32, f32)]| {
+        for pair in points.windows(2) {
+            p.line_segment([c + vec2(pair[0].0, pair[0].1), c + vec2(pair[1].0, pair[1].1)], s);
+        }
+    };
+    line(&[(-7.0, 0.0), (0.0, -6.5), (7.0, 0.0)]);
+    line(&[(-5.0, -1.5), (-5.0, 6.0), (5.0, 6.0), (5.0, -1.5)]);
+    line(&[(-1.6, 6.0), (-1.6, 2.0), (1.6, 2.0), (1.6, 6.0)]);
+}
+
 /// A ticked circle: Claude checks with you first.
 pub fn ask(p: &Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(W, color);
