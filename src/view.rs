@@ -1885,6 +1885,71 @@ mod md_tests {
         text
     }
 
+    /// Drag across `text` from `from` to `to` (relative to where it is drawn), press copy, and
+    /// return what reached the clipboard.
+    fn copy_after_drag(text: &str, width: f32, from: egui::Vec2, to: egui::Vec2) -> String {
+        let ctx = egui::Context::default();
+        let mut md = CommonMarkCache::default();
+        let origin = egui::pos2(10.0, 10.0);
+        let (a, b) = (origin + from, origin + to);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let frames = vec![
+            vec![],
+            vec![egui::Event::PointerMoved(a)],
+            vec![button(a, true)],
+            vec![egui::Event::PointerMoved(a.lerp(b, 0.5))],
+            vec![egui::Event::PointerMoved(b)],
+            vec![button(b, false)],
+            vec![],
+            vec![egui::Event::Copy],
+        ];
+        let mut copied = String::new();
+        for events in frames {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let rect = egui::Rect::from_min_size(origin, egui::vec2(width, 500.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    CommonMarkViewer::new().show(ui, &mut md, text);
+                });
+            });
+            out.textures_delta.clear();
+            for c in out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    copied = t;
+                }
+            }
+        }
+        copied
+    }
+
+    /// Selecting inside plain text copies only that, even beside a bold run that wraps onto the
+    /// next line (whose box then reaches back over the plain text).
+    #[test]
+    fn copy_takes_only_the_selection() {
+        let text = "alpha beta **gamma delta epsilon zeta eta theta iota kappa lambda mu** nu xi";
+        // Left to right, then right to left, within "alpha beta" on the first line.
+        for (from, to) in [(egui::vec2(2.0, 6.0), egui::vec2(30.0, 6.0)), (egui::vec2(30.0, 6.0), egui::vec2(2.0, 6.0))] {
+            let copied = copy_after_drag(text, 220.0, from, to);
+            assert!(!copied.is_empty(), "something was copied");
+            assert!("alpha beta".contains(copied.as_str()), "copied {copied:?} from {from:?} to {to:?}");
+        }
+    }
+
+    /// A drag that starts on the very edge of a span (here the start of `inline code`) leaves
+    /// nothing selected in that span, and none of it may be copied.
+    #[test]
+    fn copy_from_the_edge_of_a_span_leaves_it_out() {
+        let text = "Plain words here and `inline code` then more plain words";
+        let mut seen = Vec::new();
+        // Across where "Plain words here and " ends, at the edge or just past it.
+        for x in (100..=112).map(|x| x as f32) {
+            let copied = copy_after_drag(text, 600.0, egui::vec2(x, 6.0), egui::vec2(40.0, 6.0));
+            assert!(!copied.contains("code"), "from x {x} copied {copied:?}");
+            seen.push(copied);
+        }
+        assert!(seen.iter().any(|c| c.ends_with("and ")), "some drags take the plain text up to the code: {seen:?}");
+    }
+
     #[test]
     fn chunks_cover_the_text_and_cut_between_blocks() {
         let text = long_answer();

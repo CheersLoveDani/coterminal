@@ -1,6 +1,6 @@
 [package]
 name = "coterminal"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 
 [dependencies]
@@ -34,4 +34,5 @@ exclude = ["vendor"]
 [patch.crates-io]
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
+egui = { path = "vendor/egui" }
 

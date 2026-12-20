@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "coterminal"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arboard",
  "base64",
@@ -1003,8 +1003,6 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31ec8afef9124ff0d878187fc02023e61af8823e328bbefd4a4c2b112ca438b"
 dependencies = [
  "accesskit",
  "ahash",
