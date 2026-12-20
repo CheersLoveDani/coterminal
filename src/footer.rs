@@ -556,6 +556,8 @@ fn body(
     let mut submit = false;
     let mut cursor_to_end = false;
     let offer = session.suggestion.as_deref().filter(|_| inp.text.is_empty() && attachments.is_empty() && session.status == Status::Idle);
+    let edge_id = input_id.with("edge");
+    let edge: (bool, bool) = ui.data(|d| d.get_temp(edge_id)).unwrap_or((true, true));
     if has_focus {
         ui.input_mut(|i| {
             if !sugg.is_empty() {
@@ -581,9 +583,12 @@ fn body(
             } else if let Some(text) = offer.filter(|_| i.consume_key(Modifiers::NONE, Key::Tab)) {
                 inp.text = text.to_string();
                 cursor_to_end = true;
-            } else if !inp.text.contains('\n') {
-                let up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
-                let down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
+            } else {
+                // Up and Down move between lines first; only on the top or bottom line do they go
+                // through earlier prompts. Where the cursor was is known from the last frame.
+                let (top, bottom) = edge;
+                let up = top && i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                let down = bottom && i.consume_key(Modifiers::NONE, Key::ArrowDown);
                 if up && !inp.history.is_empty() {
                     if inp.hist_pos.is_none() {
                         inp.draft = std::mem::take(&mut inp.text);
@@ -591,15 +596,18 @@ fn body(
                     let pos = inp.hist_pos.map(|p| p.saturating_sub(1)).unwrap_or(inp.history.len() - 1);
                     inp.hist_pos = Some(pos);
                     inp.text = inp.history[pos].clone();
+                    cursor_to_end = true;
                 }
                 if down {
                     if let Some(p) = inp.hist_pos {
                         if p + 1 < inp.history.len() {
                             inp.hist_pos = Some(p + 1);
                             inp.text = inp.history[p + 1].clone();
+                            cursor_to_end = true;
                         } else {
                             inp.hist_pos = None;
                             inp.text = std::mem::take(&mut inp.draft);
+                            cursor_to_end = true;
                         }
                     }
                 }
@@ -680,7 +688,15 @@ fn body(
     let left = max_h - (ui.cursor().top() - rest_top);
     let input_h = if panels { left.min(max_h * 0.5) } else { left }.clamp(36.0, 180.0);
     boxed(ui, "input", |ui| {
-        egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(input_h).min_scrolled_height(input_h).show(ui, |ui| ui.add(edit));
+        egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(input_h).min_scrolled_height(input_h).show(ui, |ui| {
+            let out = edit.show(ui);
+            let rows = out.galley.rows.len();
+            let edge = out.cursor_range.map_or((true, true), |r| {
+                let row = out.galley.layout_from_cursor(r.primary).row;
+                (row == 0, row + 1 >= rows)
+            });
+            ui.data_mut(|d| d.insert_temp(edge_id, edge));
+        });
     });
     let bottom = ui.min_rect().bottom();
     remember_height(ui, rest_id, bottom - rest_top);
@@ -1244,10 +1260,12 @@ struct Keys {
     enter: bool,
     space: bool,
     esc: bool,
+    left: bool,
+    right: bool,
 }
 
 fn card_keys(ui: &mut Ui, enabled: bool, text_focused: bool) -> Keys {
-    let mut k = Keys { num: None, up: false, down: false, enter: false, space: false, esc: false };
+    let mut k = Keys { num: None, up: false, down: false, enter: false, space: false, esc: false, left: false, right: false };
     if !enabled {
         return k;
     }
@@ -1260,6 +1278,8 @@ fn card_keys(ui: &mut Ui, enabled: bool, text_focused: bool) -> Keys {
         k.up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
         k.down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
         k.space = i.consume_key(Modifiers::NONE, Key::Space);
+        k.left = i.consume_key(Modifiers::NONE, Key::ArrowLeft);
+        k.right = i.consume_key(Modifiers::NONE, Key::ArrowRight);
         let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         for (n, key) in nums.iter().enumerate() {
             if i.consume_key(Modifiers::NONE, *key) {
@@ -1463,12 +1483,32 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         })
         .unwrap_or_default();
     let other_idx = opts.len();
+    // A multi-select question has a last row that moves on, as Enter ticks the option it is on.
+    let last_idx = if multi { other_idx + 1 } else { other_idx };
+    let last_question = qi + 1 == questions.len();
     let text_id = ui.make_persistent_id(("other", &req.request_id, qi));
     let text_focused = ui.memory(|m| m.has_focus(text_id));
     let keys = card_keys(ui, focused, text_focused);
     let mut pick = keys.num.filter(|n| *n <= other_idx);
+    let mut go_to = None;
     let progress = if questions.len() > 1 { format!("  ({}/{})", qi + 1, questions.len()) } else { String::new() };
     card_frame(ui, &format!("☐ {header}{progress}"), |ui| {
+        if questions.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for (k, q) in questions.iter().enumerate() {
+                    let name = q.get("header").and_then(Value::as_str).unwrap_or("Question");
+                    let answered = !inp.q_answers[k].is_empty() || !inp.q_other[k].trim().is_empty();
+                    let text = format!("{} {name}", if answered { "✔" } else { "○" });
+                    let color = if k == qi { crate::theme::cur().key } else { dim() };
+                    let text = RichText::new(text).small().color(color);
+                    let r = ui.add(egui::Label::new(if k == qi { text.underline().strong() } else { text }).sense(Sense::click()));
+                    if r.on_hover_text("Go to this question (← →)").clicked() {
+                        go_to = Some(k);
+                    }
+                }
+            });
+        }
         ui.add(egui::Label::new(RichText::new(&question).strong()).wrap());
         for (n, (label, desc)) in opts.iter().enumerate() {
             let mark = if multi { if inp.q_answers[qi].contains(&n) { "[✔] " } else { "[ ] " } } else { "" };
@@ -1479,10 +1519,14 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         if option_row(ui, other_idx + 1, inp.card_sel == other_idx, "Type something else", "") {
             pick = Some(other_idx);
         }
-        if inp.card_sel == other_idx {
+        if inp.card_sel == other_idx || !inp.q_other[qi].is_empty() {
             text_box(ui, &mut inp.q_other[qi], "your answer", text_id);
         }
-        let hint = if multi { "space/click to toggle · enter to continue · esc to cancel" } else { "enter to select · esc to cancel" };
+        if multi && option_row(ui, last_idx + 1, inp.card_sel == last_idx, if last_question { "Submit" } else { "Next" }, "") {
+            pick = Some(last_idx);
+        }
+        let moves = if questions.len() > 1 { " · ← → between questions" } else { "" };
+        let hint = if multi { format!("enter or space to tick{moves} · esc to cancel") } else { format!("enter to select{moves} · esc to cancel") };
         ui.label(RichText::new(hint).small().color(dim()));
     });
     if let Some(h) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::NULL.with("card_hover"))) {
@@ -1492,7 +1536,7 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         inp.card_sel = inp.card_sel.saturating_sub(1);
     }
     if keys.down {
-        inp.card_sel = (inp.card_sel + 1).min(other_idx);
+        inp.card_sel = (inp.card_sel + 1).min(last_idx);
     }
     if keys.esc {
         session.answer_permission(false, None, false, "The user declined to answer the question.");
@@ -1500,40 +1544,56 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         inp.card_sel = 0;
         return;
     }
-    if let Some(n) = pick {
-        inp.card_sel = n;
-        if n == other_idx {
+    if keys.left && qi > 0 {
+        go_to = Some(qi - 1);
+    }
+    if keys.right && !last_question {
+        go_to = Some(qi + 1);
+    }
+    if let Some(k) = go_to.filter(|k| *k != qi) {
+        inp.q_index = k;
+        inp.card_sel = inp.q_answers[k].first().copied().unwrap_or(0);
+        return;
+    }
+    // Enter on a row acts as a click on it; in the text box, it moves on.
+    if pick.is_none() && keys.enter && !text_focused {
+        pick = Some(inp.card_sel);
+    }
+    if pick.is_none() && keys.space && multi && inp.card_sel < other_idx {
+        pick = Some(inp.card_sel);
+    }
+    match pick {
+        Some(n) if n == other_idx => {
+            inp.card_sel = n;
             ui.memory_mut(|m| m.request_focus(text_id));
             return;
         }
-        if multi {
-            let a = &mut inp.q_answers[qi];
-            if let Some(p) = a.iter().position(|x| *x == n) {
-                a.remove(p);
-            } else {
-                a.push(n);
+        Some(n) if n < other_idx => {
+            inp.card_sel = n;
+            if multi {
+                let a = &mut inp.q_answers[qi];
+                if let Some(p) = a.iter().position(|x| *x == n) {
+                    a.remove(p);
+                } else {
+                    a.push(n);
+                }
+                return;
             }
-            return;
+            inp.q_answers[qi] = vec![n];
+            inp.q_other[qi].clear();
         }
-        inp.q_answers[qi] = vec![n];
-    } else if keys.space && multi && inp.card_sel < other_idx {
-        let n = inp.card_sel;
-        let a = &mut inp.q_answers[qi];
-        if let Some(p) = a.iter().position(|x| *x == n) {
-            a.remove(p);
-        } else {
-            a.push(n);
+        Some(_) => {}
+        None if keys.enter && text_focused => {
+            if !multi && !inp.q_other[qi].trim().is_empty() {
+                inp.q_answers[qi].clear();
+            }
         }
-        return;
-    } else if keys.enter && !multi && inp.card_sel < other_idx {
-        inp.q_answers[qi] = vec![inp.card_sel];
-    } else if !keys.enter {
-        return;
+        None => return,
     }
 
-    if qi + 1 < questions.len() {
+    if !last_question {
         inp.q_index = qi + 1;
-        inp.card_sel = 0;
+        inp.card_sel = inp.q_answers[qi + 1].first().copied().unwrap_or(0);
         return;
     }
     let mut answers = serde_json::Map::new();
@@ -1611,6 +1671,76 @@ mod tab_tests {
             seen.push(inp.text.clone());
         }
         assert_eq!(seen[1..], ["second", "first", "second", "a long message I have not sent yet"]);
+    }
+    /// In a prompt of several lines, Up and Down move between its lines before earlier prompts.
+    #[test]
+    fn arrows_move_lines_before_history() {
+        let ctx = egui::Context::default();
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        session.status = Status::Idle;
+        let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
+        inp.history = vec!["old".into()];
+        inp.text = "line one\nline two".into();
+        let id = egui::Id::new("input");
+        let mut focus = true;
+        let mut seen = Vec::new();
+        use Key::*;
+        for (k, key) in [None, None, Some(ArrowUp), Some(ArrowUp), Some(ArrowDown), Some(ArrowUp), Some(ArrowDown), Some(ArrowDown)].into_iter().enumerate() {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 500.0))), ..Default::default() };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                if k == 1 {
+                    move_cursor_to_end(ui, id, &inp.text);
+                }
+                footer(ui, FooterCtx { inp: &mut inp, attachments: &mut attachments, session: &mut session, md: &mut md, focused: true, focus_request: &mut focus, input_id: id });
+            });
+            out.textures_delta.clear();
+            seen.push(inp.text.clone());
+        }
+        let draft = "line one\nline two";
+        assert_eq!(seen[2], draft, "the first Up moves to the first line");
+        assert_eq!(seen[3], "old", "the second Up, on the top line, goes back a prompt");
+        assert_eq!(seen[4], draft, "Down brings the draft back");
+        assert_eq!(seen[5], draft, "with the cursor at its end, Up moves a line again");
+        assert_eq!(seen[6], draft, "and Down moves back to the last line");
+        assert_eq!(seen[7], draft, "Down on the last line with nothing newer keeps the draft");
+    }
+    /// Enter ticks options in a multi-select question, and ← → move between questions.
+    #[test]
+    fn questions_tick_and_go_back() {
+        let ctx = egui::Context::default();
+        let mut session = Session::blank(Path::new("."), None, &ctx);
+        session.status = Status::Idle;
+        let questions = serde_json::json!({"questions": [
+            {"question": "Which?", "header": "Pick", "multiSelect": true, "options": [{"label": "A"}, {"label": "B"}]},
+            {"question": "Sure?", "header": "Check", "options": [{"label": "X"}, {"label": "Y"}]},
+        ]});
+        session.pending.push_back(crate::session::PermissionRequest { request_id: "q".into(), tool_name: "AskUserQuestion".into(), input: questions, suggestions: Value::Null, tool_use_id: None });
+        let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
+        let mut focus = true;
+        let mut seen = Vec::new();
+        use Key::*;
+        for key in [None, Some(Enter), Some(ArrowDown), Some(Enter), Some(ArrowRight), Some(ArrowLeft), Some(ArrowDown), Some(ArrowDown), Some(ArrowDown), Some(Enter), Some(ArrowDown), Some(Enter)] {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 500.0))), ..Default::default() };
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                footer(ui, FooterCtx { inp: &mut inp, attachments: &mut attachments, session: &mut session, md: &mut md, focused: true, focus_request: &mut focus, input_id: egui::Id::unique("input") });
+            });
+            out.textures_delta.clear();
+            seen.push((inp.q_index, inp.card_sel, inp.q_answers.clone()));
+        }
+        let ticked = vec![vec![0, 1], vec![]];
+        assert_eq!(seen[1], (0, 0, vec![vec![0], vec![]]), "Enter ticks A and stays");
+        assert_eq!(seen[3], (0, 1, ticked.clone()), "and B");
+        assert_eq!(seen[4].0, 1, "→ goes to the next question");
+        assert_eq!(seen[5], (0, 0, ticked.clone()), "← comes back with the ticks kept");
+        assert_eq!(seen[8].1, 3, "down to Next");
+        assert_eq!(seen[9].0, 1, "Next moves on");
+        assert!(session.pending.is_empty(), "picking Y on the last question answers it all");
     }
     /// The input stays inside its pane, whatever is above it and however small the pane is.
     #[test]

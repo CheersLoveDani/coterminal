@@ -220,6 +220,8 @@ pub struct Session {
     pub mcp_servers: Vec<McpServer>,
     pub terminal_only: Vec<String>,
     pub model_choice: Option<String>,
+    /// Set when the model is switched from in here; the app takes it to start new panes with.
+    pub model_picked: bool,
     pub activity: Option<String>,
     pub remote_url: Option<String>,
     pub title: Option<String>,
@@ -292,6 +294,7 @@ impl Session {
             mcp_servers: Vec::new(),
             terminal_only: Vec::new(),
             model_choice: None,
+            model_picked: false,
             activity: None,
             remote_url: None,
             title: None,
@@ -340,6 +343,10 @@ impl Session {
             "stdio",
             "--prompt-suggestions",
         ]);
+        // The terminal version turns Claude in Chrome on by itself; started like this it has to be asked.
+        if !extra_args.iter().any(|a| a == "--chrome" || a == "--no-chrome") {
+            cmd.arg("--chrome");
+        }
         cmd.args(extra_args);
         if let Some(id) = resume {
             cmd.args(["--resume", id]);
@@ -944,6 +951,7 @@ impl Session {
         let display = info.map(|m| m.display).unwrap_or_else(|| model.to_string());
         self.model = Some(resolved);
         self.model_choice = Some(model.to_string());
+        self.model_picked = true;
         self.entries.push(Entry::Info(format!("Model set to {display}")));
     }
 

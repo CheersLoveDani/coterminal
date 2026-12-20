@@ -203,6 +203,9 @@ struct Config {
     claude_args: Vec<String>,
     #[serde(default)]
     launch: Option<Launch>,
+    /// The model last switched to in a pane. New panes start with it over `launch.model`.
+    #[serde(default)]
+    last_model: String,
     #[serde(default)]
     theme: String,
     #[serde(default = "yes")]
@@ -245,7 +248,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, home: false, pins: Vec::new(), home_by_tab: false, claude_args: Vec::new(), launch: None, theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true, auto_update: true }
+        Self { tabs: Vec::new(), active: 0, home: false, pins: Vec::new(), home_by_tab: false, claude_args: Vec::new(), launch: None, last_model: String::new(), theme: String::new(), flash_taskbar: true, highlight_attention: true, animations: true, ambient: true, zoom: default_zoom(), keys: Default::default(), default_panes: 1, auto_start: true, auto_update: true }
     }
 }
 
@@ -345,12 +348,14 @@ impl Tab {
         Self { cfg, panes, focused: 0, zoomed: None, recent: None, recent_at: None }
     }
 
-    fn launch(&self, global: &Launch) -> Launch {
+    /// `last_model` is the model last switched to in any pane; it stands in for the app-wide one.
+    fn launch(&self, global: &Launch, last_model: &str) -> Launch {
         let skip = self.cfg.skip_permissions.unwrap_or(global.skip_permissions);
+        let model = [self.cfg.model.trim(), last_model.trim(), global.model.trim()].into_iter().find(|m| !m.is_empty()).unwrap_or_default();
         Launch {
             skip_permissions: skip,
             permission_mode: self.cfg.permission_mode.clone().unwrap_or_else(|| global.permission_mode.clone()),
-            model: if self.cfg.model.trim().is_empty() { global.model.clone() } else { self.cfg.model.clone() },
+            model: model.to_string(),
             extra: [global.extra.trim(), self.cfg.args.trim()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" "),
         }
     }
@@ -591,6 +596,7 @@ pub struct App {
     limits: Vec<crate::session::Limit>,
     limits_at: Option<std::time::Instant>,
     launch: Launch,
+    last_model: String,
     theme: usize,
     flash_taskbar: bool,
     highlight_attention: bool,
@@ -707,6 +713,7 @@ impl App {
             limits: Vec::new(),
             limits_at: None,
             launch,
+            last_model: cfg.last_model,
             theme,
             flash_taskbar: cfg.flash_taskbar,
             highlight_attention: cfg.highlight_attention,
@@ -797,6 +804,18 @@ impl App {
         }
     }
 
+    /// Remember a model switched to in any pane, so new panes and windows start with it.
+    fn note_model(&mut self) {
+        for s in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()).filter_map(|p| p.session.as_mut()) {
+            if std::mem::take(&mut s.model_picked) {
+                if let Some(m) = s.model_choice.clone().filter(|m| *m != self.last_model) {
+                    self.last_model = m;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     /// Ask the interrupted panes to carry on.
     fn continue_interrupted(&mut self) {
         for (tab, pane) in std::mem::take(&mut self.interrupted) {
@@ -852,6 +871,7 @@ impl App {
             home_by_tab: self.home_state.by_tab,
             claude_args: self.launch.args(),
             launch: Some(self.launch.clone()),
+            last_model: self.last_model.clone(),
             theme: theme::THEMES[self.theme].id.to_string(),
             flash_taskbar: self.flash_taskbar,
             highlight_attention: self.highlight_attention,
@@ -2163,6 +2183,10 @@ impl App {
             self.focus_input = true;
         }
         if before != (self.launch.clone(), self.theme, self.flash_taskbar, self.highlight_attention, self.animations, self.ambient) {
+            if before.0.model != self.launch.model {
+                // Picking a default here outranks whatever a pane switched to last.
+                self.last_model.clear();
+            }
             self.dirty = true;
         }
     }
@@ -2848,7 +2872,7 @@ impl App {
         if i >= tab.panes.len() {
             return;
         }
-        let args = tab.launch(&self.launch).args();
+        let args = tab.launch(&self.launch, &self.last_model).args();
         match action {
             PaneAction::DragStart => {
                 if tab.zoomed.is_none() && tab.panes.len() > 1 {
@@ -2941,7 +2965,7 @@ impl App {
         let tab_id = tab.cfg.id;
         let tab_cwd = tab.cfg.cwd.clone();
         let tab_name = tab.cfg.name.clone();
-        let start_with = tab.launch(&self.launch);
+        let start_with = tab.launch(&self.launch, &self.last_model);
         let can_move = !zoomed && tab.panes.len() > 1;
         let can_remove = tab.panes.len() > 1;
         let can_split = tab.panes.len() < layout::MAX_PANES;
@@ -3469,9 +3493,20 @@ fn overlay_controls(
         (r, resp)
     };
     if has_session && hovered {
+        // The pane goes at once; a tab's only pane cannot go, so there it just ends the Claude.
         let (r, resp) = button(ui, Sense::click(), 22.0, "close");
         paint_icon(ui, r, ChromeIcon::Close, resp.hovered(), 0.8, icon_radius);
-        if resp.on_hover_text(format!("End this Claude (resumable); {} closes the pane", keys::hint(Action::ClosePane))).clicked() {
+        let tip = if can_remove { "Close this pane" } else { "End this Claude" };
+        if resp.on_hover_text(format!("{tip} ({})", keys::hint(Action::ClosePane))).clicked() {
+            action = Some(if can_remove { PaneAction::Remove } else { PaneAction::Stop });
+        }
+        let (r, resp) = button(ui, Sense::click(), 22.0, "switch");
+        let color = if resp.hovered() { Color32::WHITE } else { gray(0xb0) };
+        let stroke = Stroke::new(1.2, color);
+        ui.painter().circle_stroke(r.center(), 5.5, stroke);
+        ui.painter().line_segment([r.center(), r.center() + vec2(0.0, -3.5)], stroke);
+        ui.painter().line_segment([r.center(), r.center() + vec2(2.5, 1.5)], stroke);
+        if resp.on_hover_text("New or earlier conversation: end this Claude (resumable) and pick another").clicked() {
             action = Some(PaneAction::Stop);
         }
     } else if can_remove && hovered {
@@ -3765,6 +3800,7 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         self.poll_sessions(&ctx, minimized);
         self.note_live();
+        self.note_model();
         self.detached_windows(&ctx);
         self.fix_active();
         self.main_active = self.active;
