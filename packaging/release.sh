@@ -50,7 +50,13 @@ fi
 
 # This is a fork, so say which repository: gh would otherwise pick the one it was forked from.
 repo=$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')
-git push origin HEAD
+# From a detached checkout (a clean worktree), push the branch yourself first.
+if git symbolic-ref -q HEAD >/dev/null; then
+    git push origin HEAD
+elif ! git branch -r --contains HEAD | grep -q .; then
+    echo "release: this commit is on no pushed branch; push it first" >&2
+    exit 1
+fi
 if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
     git tag -a "$tag" -m "Coterminal $version"
 fi
