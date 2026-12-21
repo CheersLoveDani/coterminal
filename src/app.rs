@@ -663,6 +663,8 @@ enum PaneAction {
     DragStart,
     Remove,
     Split,
+    /// Open a terminal in the tab's folder; with `carry_on`, the pane's conversation goes there too.
+    Terminal { carry_on: bool },
 }
 
 enum LayoutCmd {
@@ -1757,6 +1759,10 @@ impl App {
                     ui.separator();
                     if ui.button("Rename").clicked() {
                         self.renaming = Some((i, tab.cfg.name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Open a terminal here").clicked() {
+                        let _ = crate::os::terminal(&tab.cfg.cwd, &[]);
                         ui.close();
                     }
                     if ui.button("Change folder…").clicked() {
@@ -3101,6 +3107,24 @@ impl App {
                     self.apply(new, PaneAction::Start { resume: false }, ctx);
                 }
             }
+            PaneAction::Terminal { carry_on } => {
+                let pane = &tab.panes[i];
+                let id = pane.session.as_ref().and_then(|s| s.session_id.clone()).or_else(|| pane.saved_id.clone());
+                let command: Vec<String> = match id.filter(|_| carry_on) {
+                    Some(id) => ["claude".to_string()].into_iter().chain(args).chain(["--resume".to_string(), id]).collect(),
+                    None => Vec::new(),
+                };
+                let opened = crate::os::terminal(&tab.cfg.cwd, &command);
+                if let Err(e) = &opened {
+                    if let Some(s) = tab.panes[i].session.as_mut() {
+                        s.entries.push(Entry::Info(format!("Could not open a terminal: {e}")));
+                    }
+                }
+                // Both at once would write to the same conversation.
+                if opened.is_ok() && !command.is_empty() {
+                    self.apply(i, PaneAction::Stop, ctx);
+                }
+            }
             PaneAction::Remove => {
                 tab.remove_pane(i);
                 self.focus_input = true;
@@ -3525,7 +3549,7 @@ impl App {
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || enter {
                 return Some(PaneAction::Start { resume: false });
             }
-            return overlay_controls(&mut ui, chrome, bar, zoomed, false, can_move && !th.glow, can_remove, can_split, None, None, None, None, &mut pane.popup).or(header_action);
+            return overlay_controls(&mut ui, chrome, bar, zoomed, false, can_move && !th.glow, can_remove, can_split, None, None, None, None, &mut pane.popup, pane.saved_id.is_some()).or(header_action);
         };
 
         let input_id = ui.scope_id().with(("input", tab_id, i));
@@ -3604,8 +3628,9 @@ impl App {
             pane.derived = Some(Derived { key, built: std::time::Instant::now(), agents: agent_list(session), artifacts: artifact_list(session), feed: feed::collect(session) });
         }
         let remote = session.remote_url.clone();
+        let carry_on = session.session_id.is_some() && session.entries.iter().any(|e| matches!(e, Entry::User { .. }));
         let d = pane.derived.as_ref().expect("derived lists were just built");
-        let overlay = overlay_controls(&mut ui, chrome, bar, zoomed, true, can_move && !th.glow, can_remove, can_split, Some(&d.agents), Some(&d.artifacts), Some(&d.feed), remote.as_deref(), &mut pane.popup);
+        let overlay = overlay_controls(&mut ui, chrome, bar, zoomed, true, can_move && !th.glow, can_remove, can_split, Some(&d.agents), Some(&d.artifacts), Some(&d.feed), remote.as_deref(), &mut pane.popup, carry_on);
         match fa {
             Some(FooterAction::Clear) => Some(PaneAction::Start { resume: false }),
             Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
@@ -3679,6 +3704,7 @@ fn overlay_controls(
     feed: Option<&[feed::FeedItem]>,
     remote: Option<&str>,
     popup: &mut Option<Badge>,
+    can_carry_on: bool,
 ) -> Option<PaneAction> {
     let mut action = None;
     let glow = bar.is_some();
@@ -3727,6 +3753,24 @@ fn overlay_controls(
         }
     }
     if hovered {
+        let (r, resp) = button(ui, Sense::click(), 22.0, "terminal");
+        icons::terminal(ui.painter(), r.center(), if resp.hovered() { Color32::WHITE } else { gray(0xb0) });
+        if can_carry_on {
+            let resp = resp.on_hover_text("Open a terminal here");
+            egui::Popup::menu(&resp).show(|ui| {
+                widgets::ui_text(ui);
+                if ui.button("Terminal in this folder").clicked() {
+                    action = Some(PaneAction::Terminal { carry_on: false });
+                    ui.close();
+                }
+                if ui.button("Continue this conversation in a terminal").on_hover_text("It ends here and carries on in the terminal, with claude --resume").clicked() {
+                    action = Some(PaneAction::Terminal { carry_on: true });
+                    ui.close();
+                }
+            });
+        } else if resp.on_hover_text("Open a terminal in this folder").clicked() {
+            action = Some(PaneAction::Terminal { carry_on: false });
+        }
         let (r, resp) = button(ui, Sense::click(), 22.0, "max");
         paint_icon(ui, r, if zoomed { ChromeIcon::Restore } else { ChromeIcon::Maximise }, resp.hovered(), 0.8, icon_radius);
         if resp.on_hover_text(format!("{} ({})", if zoomed { "Restore" } else { "Maximise" }, keys::hint(Action::ZoomPane))).clicked() {

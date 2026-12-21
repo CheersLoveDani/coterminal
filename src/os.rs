@@ -34,6 +34,26 @@ mod imp {
         }
         let _ = cmd.spawn();
     }
+
+    pub fn terminal(dir: &std::path::Path, command: &[String]) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        // Windows Terminal when it is there, else a console window of its own.
+        let mut wt = std::process::Command::new("wt.exe");
+        wt.arg("-d").arg(dir);
+        if !command.is_empty() {
+            // Through cmd, so the terminal stays open once the command is done.
+            wt.arg("cmd.exe").arg("/K").args(command);
+        }
+        if wt.spawn().is_ok() {
+            return Ok(());
+        }
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        if !command.is_empty() {
+            cmd.arg("/K").args(command);
+        }
+        cmd.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn().map(drop)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -82,6 +102,16 @@ mod imp {
         }
         let _ = cmd.arg(path).spawn();
     }
+
+    pub fn terminal(dir: &std::path::Path, command: &[String]) -> std::io::Result<()> {
+        if command.is_empty() {
+            return std::process::Command::new("open").args(["-a", "Terminal"]).arg(dir).spawn().map(drop);
+        }
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let line = format!("cd {} && {}", quote(&dir.to_string_lossy()), command.iter().map(|c| quote(c)).collect::<Vec<_>>().join(" "));
+        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", line.replace('\\', "\\\\").replace('"', "\\\""));
+        std::process::Command::new("osascript").args(["-e", &script]).spawn().map(drop)
+    }
 }
 
 /// Is the left mouse button held right now?
@@ -98,6 +128,11 @@ pub fn cursor() -> Option<(f32, f32)> {
 /// Open `path` in the file manager or its default app; with `select`, show it in its folder.
 pub fn reveal(path: &Path, select: bool) {
     imp::reveal(path, select)
+}
+
+/// Open a terminal window in `dir`, running `command` there if it is not empty.
+pub fn terminal(dir: &Path, command: &[String]) -> std::io::Result<()> {
+    imp::terminal(dir, command)
 }
 
 /// Shortcut text written the Windows way, as this platform's keyboard has it.
