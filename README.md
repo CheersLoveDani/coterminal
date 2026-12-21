@@ -35,6 +35,7 @@ Coterminal puts every session on screen at once and tells you which ones need yo
 
 - Each tab is a project: a folder, a colour, its own panes and its own launch options.
 - **Drag a pane onto the tab strip** to move it to another tab, or onto empty strip space to give it a tab of its own. The running Claude moves with it.
+- **Drag a tab along the strip** to put your tabs in the order you want.
 - **Drag a tab out of the strip** (or right-click → *Move to its own window*) to detach it into a separate window, ideal for a second monitor. Drag the window back onto the strip to dock it.
 - Panes can be dragged between windows. Window positions are remembered.
 - **Open in Coterminal** from Explorer's right-click menu, in the Windows 11 menu alongside Terminal (switch it on in Settings; needs Developer Mode, otherwise it appears under *Show more options*). On macOS it is a Finder Quick Action: switch it on in Settings, then right-click a folder → *Quick Actions* → *Open in Coterminal*. If the app is already running, the folder opens as a new tab in that window.

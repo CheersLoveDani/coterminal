@@ -512,6 +512,94 @@ fn shrink_tabs(wanted: &[f32], room: f32) -> (Vec<f32>, bool) {
     (wanted.iter().map(|w| w.min(cap.max(MIN_TAB))).collect(), cap < MIN_TAB)
 }
 
+/// A tab being dragged along the strip, or out of it.
+struct TabDrag {
+    id: u64,
+    /// Where on the tab the mouse took hold of it.
+    grab: egui::Vec2,
+    /// Pulled far enough down that letting go gives it its own window.
+    torn: bool,
+}
+
+/// Where a dragged tab belongs, given each tab's left edge and width and where its own left edge
+/// has been dragged to. It passes a neighbour once it covers half of it.
+fn tab_place(slots: &[(f32, f32)], at: usize, left: f32) -> usize {
+    let right = left + slots[at].1;
+    let middle = |k: usize| slots[k].0 + slots[k].1 / 2.0;
+    let mut to = at;
+    while to + 1 < slots.len() && right > middle(to + 1) {
+        to += 1;
+    }
+    while to > 0 && left < middle(to - 1) {
+        to -= 1;
+    }
+    to
+}
+
+/// Where the tab at `i` ends up when the one at `from` is moved to `to`.
+fn index_after_move(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < i && i <= to {
+        i - 1
+    } else if to <= i && i < from {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// A small picture of the window a tab would get, while it is dragged out of the strip.
+fn window_preview(painter: &egui::Painter, tab: &Tab, rect: Rect, t: f32) {
+    let th = theme::cur();
+    let painter = painter.with_clip_rect(rect.expand(24.0).intersect(painter.clip_rect()));
+    let fade = |c: Color32| theme::alpha(c, t);
+    let radius = theme::round(8);
+    let [r, g, b] = tab.cfg.color;
+    let base = Color32::from_rgb(r, g, b);
+    for k in 1..=5 {
+        painter.rect_filled(rect.expand(k as f32 * 3.0).translate(vec2(0.0, 5.0)), radius + 3 * k, theme::alpha(Color32::BLACK, 0.09 * t));
+    }
+    painter.rect_filled(rect, radius, fade(theme::mix(th.bg, Color32::BLACK, 0.1)));
+    let bar = rect.with_max_y((rect.top() + 28.0).min(rect.bottom()));
+    painter.rect_filled(bar, CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, fade(theme::mix(th.titlebar, base, 0.35)));
+    let line = |text: &str, font: FontId, color: Color32, at: egui::Pos2, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, fade(color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(4.0));
+        let galley = painter.layout_job(job);
+        painter.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, fade(color));
+    };
+    painter.circle_filled(pos2(bar.left() + 13.0, bar.center().y), 4.0, fade(theme::mix(base, Color32::WHITE, 0.25)));
+    line(&tab.cfg.name, theme::ui_bold(12.5), Color32::WHITE, pos2(bar.left() + 24.0, bar.center().y), bar.width() - 34.0);
+    let body = Rect::from_min_max(pos2(rect.left() + 6.0, bar.bottom() + 6.0), rect.max - vec2(6.0, 28.0));
+    if body.width() > 30.0 && body.height() > 24.0 {
+        for (i, cell) in tab.cfg.layout.rects(body, 4.0) {
+            let Some(pane) = tab.panes.get(i) else { continue };
+            let inside = painter.with_clip_rect(cell.intersect(painter.clip_rect()));
+            painter.rect_filled(cell, theme::round(4), fade(th.pane_bg));
+            painter.rect_stroke(cell, theme::round(4), Stroke::new(1.0, fade(th.border)), egui::StrokeKind::Inside);
+            let (title, dot) = match &pane.session {
+                Some(s) => (home::card_of(s).title, if attn_of(s) == Attn::Input { th.attention } else if s.status == Status::Busy { accent() } else { th.green }),
+                None => ("Empty".to_string(), th.dim),
+            };
+            inside.circle_filled(cell.min + vec2(9.0, 11.0), 2.5, fade(dot));
+            line(&title, theme::ui_font(10.0), th.text, cell.min + vec2(16.0, 11.0), cell.width() - 22.0);
+            // Lines of text too small to read.
+            let mut y = cell.top() + 24.0;
+            for k in 0.. {
+                if pane.session.is_none() || y + 3.0 > cell.bottom() - 6.0 {
+                    break;
+                }
+                let w = (cell.width() - 16.0) * [0.9, 0.7, 0.82, 0.45][k % 4];
+                inside.rect_filled(Rect::from_min_size(pos2(cell.left() + 8.0, y), vec2(w.max(0.0), 3.0)), 1, theme::alpha(th.text, 0.13 * t));
+                y += if k % 4 == 3 { 13.0 } else { 7.0 };
+            }
+        }
+    }
+    line("Release to open in its own window", theme::ui_font(11.0), th.dim, pos2(rect.left() + 10.0, rect.bottom() - 14.0), rect.width() - 20.0);
+    painter.rect_stroke(rect, radius, Stroke::new(1.5, fade(theme::mix(base, Color32::WHITE, 0.2))), egui::StrokeKind::Inside);
+}
+
 /// The tab after (or before) `at` in the strip, where `None` is the home tab at its start.
 fn step_tab(docked: &[usize], at: Option<usize>, next: bool) -> Option<usize> {
     let n = docked.len() + 1;
@@ -641,6 +729,9 @@ pub struct App {
     main_active: usize,
     /// A tab to bring forward once the current frame's drawing is done.
     goto: Option<usize>,
+    tab_drag: Option<TabDrag>,
+    /// How far each tab still is from its place in the strip, and since when it has been moving there.
+    tab_shift: std::collections::HashMap<u64, (f32, f64)>,
     /// A detached window being dragged by its title bar.
     window_drag: Option<u64>,
     dock_hint: bool,
@@ -748,6 +839,8 @@ impl App {
             explorer_menu: None,
             cross: None,
             main_active: 0,
+            tab_drag: None,
+            tab_shift: Default::default(),
             goto: None,
             window_drag: None,
             dock_hint: false,
@@ -1412,19 +1505,31 @@ impl App {
         let mut drop_tab = None;
         let mut undock = None;
         let mut hint: Option<&str> = None;
+        let mut tab_move = None;
+        let now = ui.input(|i| i.time);
+        let glide = if self.animations { 0.16 } else { 0.0 };
+        let shift_of = |shifts: &std::collections::HashMap<u64, (f32, f64)>, id: u64| {
+            let (from, since) = shifts.get(&id).copied().unwrap_or_default();
+            if glide > 0.0 { from * (1.0 - theme::ease(((now - since) / glide) as f32)) } else { 0.0 }
+        };
+        self.tab_shift.retain(|_, (_, since)| now - *since < glide);
+        if !self.tab_shift.is_empty() {
+            ui.ctx().request_repaint();
+        }
         ui.horizontal(|ui| {
             let full = ui.max_rect();
             ui.spacing_mut().item_spacing.x = if matches!(theme::cur().tabs, Tabs::Classic | Tabs::Pill) { 2.0 } else { 0.0 };
             // Bring the active tab into view when it changes, or when the room for it does.
             let shown_id = egui::Id::unique("tab_shown");
             go_home = home_tab(ui, self.home);
-            let shown = (self.active, widths.len(), strip_w.round() as i32);
+            let shown = (self.tabs.get(self.active).map(|t| t.cfg.id), widths.len(), strip_w.round() as i32);
             let reveal = strip_full && ui.data(|d| d.get_temp(shown_id)) != Some(shown);
             ui.data_mut(|d| d.insert_temp(shown_id, shown));
             let mut strip = |ui: &mut Ui| {
+            let mouse = pointer;
             let pointer = pointer.filter(|p| !strip_full || ui.clip_rect().x_range().contains(p.x));
+            let mut slots: Vec<(usize, Rect)> = Vec::new();
             for (i, tab) in self.tabs.iter_mut().enumerate() {
-                let active = i == self.active && !self.home;
                 if tab.cfg.detached {
                     continue;
                 }
@@ -1441,22 +1546,98 @@ impl App {
                     }
                     continue;
                 }
+                let (_, slot) = ui.allocate_space(vec2(widths.get(&i).copied().unwrap_or(150.0), theme::cur().tabs_h));
+                if i == self.active && !self.home && reveal && self.tab_drag.is_none() {
+                    // Clear of the faded ends.
+                    ui.scroll_to_rect(slot.expand2(vec2(24.0, 0.0)), None);
+                }
+                slots.push((i, slot));
+            }
+            // The dragged tab goes with the mouse, and the others make room as it passes them.
+            let held = self.tab_drag.as_ref().and_then(|d| slots.iter().position(|(i, _)| self.tabs[*i].cfg.id == d.id));
+            let mut held_left = None;
+            // Tabs whose place changes after this frame, and by how much.
+            let (mut passing, mut passed_by) = (Vec::new(), 0.0);
+            if let (Some(k), Some(drag), Some(p)) = (held, self.tab_drag.as_mut(), mouse) {
+                let slot = slots[k].1;
+                drag.torn = docked > 1 && p.y > slot.bottom() + 28.0;
+                if !drag.torn {
+                    let (first, last) = (slots[0].1.left(), slots[slots.len() - 1].1.right());
+                    let left = (p.x - drag.grab.x).clamp(first, (last - slot.width()).max(first));
+                    held_left = Some(left);
+                    let to = tab_place(&slots.iter().map(|(_, r)| (r.left(), r.width())).collect::<Vec<_>>(), k, left);
+                    if to != k {
+                        tab_move = Some((slots[k].0, slots[to].0));
+                        let step = slot.width() + ui.spacing().item_spacing.x;
+                        let (passed, step) = if to > k { (k + 1..to + 1, step) } else { (to..k, -step) };
+                        for (i, _) in &slots[passed] {
+                            let id = self.tabs[*i].cfg.id;
+                            let from = shift_of(&self.tab_shift, id) + step;
+                            self.tab_shift.insert(id, (from, now));
+                            passing.push(id);
+                        }
+                        passed_by = step;
+                    }
+                    if strip_full {
+                        // Held at an end of a full strip, it scrolls.
+                        let view = ui.clip_rect();
+                        let by = if p.x < view.left() + 24.0 { 7.0 } else if p.x > view.right() - 24.0 { -7.0 } else { 0.0 };
+                        if by != 0.0 {
+                            ui.scroll_with_delta(vec2(by, 0.0));
+                        }
+                    }
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx().request_repaint();
+            }
+            // Drawn last, the dragged tab is above the ones it passes.
+            if let Some(k) = held {
+                let tab = slots.remove(k);
+                slots.push(tab);
+            }
+            for (i, slot) in slots {
+                let active = i == self.active && !self.home;
+                let tab = &mut self.tabs[i];
+                let id = tab.cfg.id;
+                let is_held = self.tab_drag.as_ref().is_some_and(|d| d.id == id);
+                let torn = is_held && self.tab_drag.as_ref().is_some_and(|d| d.torn);
+                let offset = match held_left.filter(|_| is_held) {
+                    Some(left) => left - slot.left(),
+                    None if passing.contains(&id) => shift_of(&self.tab_shift, id) - passed_by,
+                    None => shift_of(&self.tab_shift, id),
+                };
+                let rect = slot.translate(vec2(offset, 0.0));
                 let [r, g, b] = tab.cfg.color;
                 let base = Color32::from_rgb(r, g, b);
                 let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
                 let th = theme::cur();
-                let width = widths.get(&i).copied().unwrap_or(150.0);
+                let width = rect.width();
                 // A narrow tab has no room for both its name and a close button.
                 let closable = width >= 96.0 || active;
                 let (font, color, before) = if th.glow { (theme::ui_bold(13.0), Color32::PLACEHOLDER, 33.0) } else { (FontId::proportional(12.5), Color32::WHITE, 24.0) };
                 let mut job = egui::text::LayoutJob::simple_singleline(label, font, color);
                 job.wrap = egui::text::TextWrapping::truncate_at_width((width - before - if closable { 26.0 } else { 8.0 }).max(8.0));
                 let galley = ui.painter().layout_job(job);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, th.tabs_h), Sense::click_and_drag());
-                if active && reveal {
-                    // Clear of the faded ends.
-                    ui.scroll_to_rect(rect.expand2(vec2(24.0, 0.0)), None);
+                // Named after the tab, not its place, so a drag carries on when the order changes.
+                let resp = ui.interact(rect, egui::Id::unique(("tab", id)), Sense::click_and_drag());
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+                    self.tab_drag = Some(TabDrag { id, grab: from - rect.min, torn: false });
+                    ui.ctx().request_repaint();
+                } else if is_held && !resp.dragged() {
+                    // Let go: it slides into its place.
+                    if torn && resp.drag_stopped() {
+                        undock = Some(i);
+                    } else {
+                        self.tab_shift.insert(id, (offset, now));
+                    }
+                    self.tab_drag = None;
+                    ui.ctx().request_repaint();
+                }
+                if is_held && !torn {
+                    // Tabs can be see-through; the one underneath should not show.
+                    ui.painter().rect_filled(rect, 0, th.titlebar);
                 }
                 let over_tab = ui.rect_contains_pointer(rect);
                 let t_act = theme::ease(ui.ctx().animate_bool_with_time(resp.id.with("active"), active, 0.2));
@@ -1560,13 +1741,8 @@ impl App {
                 } else if resp.clicked() {
                     select = Some(i);
                 }
-                if docked > 1 && pointer.is_some_and(|p| p.y > rect.bottom() + 28.0) {
-                    if resp.dragged() {
-                        hint = Some("release to open in its own window");
-                    }
-                    if resp.drag_stopped() {
-                        undock = Some(i);
-                    }
+                if torn {
+                    ui.painter().rect_filled(rect, 0, theme::alpha(th.titlebar, 0.65));
                 }
                 resp.on_hover_text(format!("{}\n{}", tab.cfg.name, tab.cfg.cwd.display())).context_menu(|ui| {
                     widgets::ui_text(ui);
@@ -1799,7 +1975,28 @@ impl App {
             painter.rect_stroke(chip, theme::round(5), Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
             painter.galley(chip.min + vec2(8.0, 4.0), galley, Color32::WHITE);
         }
+        let torn = self.tab_drag.as_ref().is_some_and(|d| d.torn);
+        let t = theme::ease(ui.ctx().animate_bool_with_time(egui::Id::unique("tab_torn"), torn, glide as f32));
+        if let (Some(drag), Some(p), true) = (&self.tab_drag, pointer, t > 0.01) {
+            if let Some(tab) = self.tabs.iter().find(|x| x.cfg.id == drag.id) {
+                // It grows out of the tab, held at the same spot.
+                let [w, h] = tab.cfg.window.map_or([1100.0, 760.0], |[_, _, w, h]| [w, h]);
+                let full = vec2(340.0, (340.0 * h / w).clamp(190.0, 300.0));
+                let size = vec2(140.0, 34.0) + (full - vec2(140.0, 34.0)) * t;
+                let rect = Rect::from_min_size(p - vec2(drag.grab.x.min(size.x * 0.5), 14.0), size);
+                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("tab_preview"));
+                window_preview(&ui.ctx().layer_painter(layer), tab, rect, t);
+            }
+        }
+        if let Some((from, to)) = tab_move {
+            self.move_tab(from, to);
+        }
         if let Some(i) = undock {
+            if let (Some(at), Some(tab)) = (Self::desktop_cursor(ui.ctx()), self.tabs.get_mut(i)) {
+                // It opens where it was let go, with its title bar under the mouse.
+                let [w, h] = tab.cfg.window.map_or([1100.0, 760.0], |[_, _, w, h]| [w, h]);
+                tab.cfg.window = Some([at.x - 90.0, at.y - 16.0, w, h]);
+            }
             self.undock(i);
         }
         if add {
@@ -2207,6 +2404,19 @@ impl App {
         if self.tabs[self.active].cfg.detached {
             self.active = (1..n).map(|k| (self.active + k) % n).find(|i| !self.tabs[*i].cfg.detached).unwrap_or(0);
         }
+    }
+
+    /// Put a tab somewhere else in the strip. Whatever refers to a tab by its place follows it.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        let at = |i: &mut usize| *i = index_after_move(*i, from, to);
+        at(&mut self.active);
+        at(&mut self.main_active);
+        self.goto.iter_mut().for_each(at);
+        self.renaming.iter_mut().for_each(|(i, _)| at(i));
+        self.settings.iter_mut().for_each(|(i, _)| at(i));
+        self.dirty = true;
     }
 
     /// Give a tab its own window. The main window always keeps at least one tab.
@@ -3985,6 +4195,96 @@ mod tests {
         assert_eq!(step_tab(&docked, Some(0), false), None);
         assert_eq!(step_tab(&docked, None, false), Some(3));
         assert_eq!(step_tab(&[], None, true), None);
+    }
+
+    #[test]
+    fn tabs_are_dragged_along_the_strip_and_out_of_it() {
+        let dir = std::env::temp_dir().join(format!("coterminal-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let tab = |id: u64, name: &str| serde_json::json!({"id": id, "name": name, "color": [200, 80, 0], "cwd": dir, "sessions": [null]});
+        let state = serde_json::json!({"tabs": [tab(1, "one"), tab(2, "two"), tab(3, "three")], "active": 1, "claude_args": [], "auto_start": false, "auto_update": false});
+        std::fs::write(&file, state.to_string()).unwrap();
+        CONFIG.set(file).expect("nothing else in the tests sets the config");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.016);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0))), time: Some(time.get()), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.tab_bar(ui));
+            out.textures_delta.clear();
+        };
+        let order = |app: &App| app.tabs.iter().map(|t| t.cfg.id).collect::<Vec<_>>();
+        let place = |id: u64| ctx.read_response(egui::Id::unique(("tab", id))).unwrap().rect;
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let drag = |app: &mut App, from: egui::Pos2, to: egui::Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(from)]);
+            frame(app, vec![button(from, true)]);
+            let mut others = place(3).left();
+            for k in 1..=40 {
+                frame(app, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 40.0))]);
+                let x = place(3).left();
+                assert!((x - others).abs() < 45.0, "a tab jumped from {others} to {x}");
+                others = x;
+            }
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        let start = place(1);
+        let (from, to) = (start.center(), start.center() + vec2(400.0, 0.0));
+        drag(&mut app, from, to);
+        assert_eq!(order(&app), [2, 3, 1]);
+        assert_eq!(app.active, 0, "the open tab stays the open one");
+        frame(&mut app, vec![button(to, false)]);
+        for _ in 0..20 {
+            frame(&mut app, vec![]);
+        }
+        assert!(app.tab_drag.is_none() && place(2).left() == start.left() && place(1).left() > place(3).left());
+        assert_eq!(order(&app), [2, 3, 1]);
+
+        // A click still opens a tab.
+        let at = place(1).center();
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![button(at, true)]);
+        frame(&mut app, vec![button(at, false)]);
+        assert_eq!(app.active, 2);
+
+        // Down and back changes nothing; down and let go gives it a window.
+        let from = place(2).center();
+        drag(&mut app, from, from + vec2(0.0, 200.0));
+        assert!(app.tab_drag.as_ref().is_some_and(|d| d.torn));
+        frame(&mut app, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut app, vec![button(from, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.tab_drag.is_none() && app.tabs.iter().all(|t| !t.cfg.detached));
+        let down = from + vec2(0.0, 200.0);
+        drag(&mut app, from, down);
+        frame(&mut app, vec![button(down, false)]);
+        assert_eq!(order(&app), [2, 3, 1]);
+        assert!(app.tabs[0].cfg.detached && !app.tabs[1].cfg.detached);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_dragged_tab_passes_its_neighbours_halfway() {
+        let slots = [(0.0, 100.0), (102.0, 200.0), (304.0, 100.0)];
+        assert_eq!(tab_place(&slots, 0, 0.0), 0);
+        assert_eq!(tab_place(&slots, 0, 101.0), 0);
+        assert_eq!(tab_place(&slots, 0, 103.0), 1);
+        // Having passed, it does not go straight back.
+        assert_eq!(tab_place(&[(0.0, 200.0), (202.0, 100.0), (304.0, 100.0)], 1, 103.0), 1);
+        assert_eq!(tab_place(&slots, 0, 304.0), 2);
+        assert_eq!(tab_place(&slots, 2, 0.0), 0);
+        for (from, to) in [(0, 3), (3, 0), (1, 2), (2, 2)] {
+            let mut order = vec![0, 1, 2, 3];
+            let x = order.remove(from);
+            order.insert(to, x);
+            for i in 0..4 {
+                assert_eq!(order[index_after_move(i, from, to)], i);
+            }
+        }
     }
 
     #[test]
