@@ -222,6 +222,8 @@ pub struct Session {
     pub model_choice: Option<String>,
     /// Set when the model is switched from in here; the app takes it to start new panes with.
     pub model_picked: bool,
+    /// Claude Code said it does not know a model it was asked to use.
+    pub model_rejected: bool,
     pub activity: Option<String>,
     pub remote_url: Option<String>,
     pub title: Option<String>,
@@ -295,6 +297,7 @@ impl Session {
             terminal_only: Vec::new(),
             model_choice: None,
             model_picked: false,
+            model_rejected: false,
             activity: None,
             remote_url: None,
             title: None,
@@ -413,7 +416,12 @@ impl Session {
             match msg {
                 Incoming::Line(line) => self.on_line(&line),
                 Incoming::Stderr(line) => {
-                    if !line.trim().is_empty() {
+                    if let Some(model) = unknown_model(&line) {
+                        self.model_rejected = true;
+                        self.entries.push(Entry::Error(format!(
+                            "This version of Claude Code does not know the model {model}. It can still work when the model was picked elsewhere (on your phone, say), but some requests fail. Run `claude update` to get a version that knows it."
+                        )));
+                    } else if !line.trim().is_empty() {
                         self.entries.push(Entry::Error(line));
                     }
                 }
@@ -1184,6 +1192,23 @@ impl Session {
             let _ = child.wait();
         }
         self.status = Status::Exited;
+    }
+}
+
+/// The model in Claude Code's "unrecognized model" error, if `line` is one.
+fn unknown_model(line: &str) -> Option<String> {
+    let json = line.split_once("unrecognized_model]")?.1.trim();
+    let v: Value = serde_json::from_str(json).ok()?;
+    Some(v.get("model").and_then(Value::as_str).unwrap_or("asked for").to_string())
+}
+
+#[cfg(test)]
+mod model_tests {
+    #[test]
+    fn an_unknown_model_is_noticed() {
+        let line = r#"[claude-code:unrecognized_model] {"model":"claude-opus-5-6","query_source":"sdk"}"#;
+        assert_eq!(super::unknown_model(line).as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(super::unknown_model("some other error"), None);
     }
 }
 

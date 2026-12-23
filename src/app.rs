@@ -902,8 +902,14 @@ impl App {
     /// Remember a model switched to in any pane, so new panes and windows start with it.
     fn note_model(&mut self) {
         for s in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()).filter_map(|p| p.session.as_mut()) {
+            // A model Claude Code does not know would make every new pane fail with it.
+            if std::mem::take(&mut s.model_rejected) && !self.last_model.is_empty() {
+                self.last_model.clear();
+                self.dirty = true;
+            }
             if std::mem::take(&mut s.model_picked) {
-                if let Some(m) = s.model_choice.clone().filter(|m| *m != self.last_model) {
+                let listed = |m: &String| s.models.iter().any(|x| x.value == *m);
+                if let Some(m) = s.model_choice.clone().filter(|m| *m != self.last_model && listed(m)) {
                     self.last_model = m;
                     self.dirty = true;
                 }
