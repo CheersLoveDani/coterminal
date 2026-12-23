@@ -669,6 +669,16 @@ fn body(
     if cursor_to_end {
         move_cursor_to_end(ui, input_id, &inp.text);
     }
+    // The model, at the right of the input, opens the model list.
+    let margin = if th.glow { 11 } else { 7 };
+    let model = (!session.models.is_empty() && ui.available_width() > 260.0).then(|| {
+        let name = session.current_model_display();
+        let name = name.split(" (").next().unwrap_or(&name).trim().to_string();
+        let galley = ui.painter().layout_no_wrap(format!("{name}  ▾"), crate::theme::ui_font(11.5), Color32::PLACEHOLDER);
+        let size = galley.size() + vec2(14.0, 6.0);
+        (galley, size)
+    });
+    let room = model.as_ref().map_or(0.0, |(_, size)| size.x + 6.0);
     let edit = egui::TextEdit::multiline(&mut inp.text)
         .id(input_id)
         .hint_text(hint)
@@ -681,14 +691,14 @@ fn body(
             Frame::new()
                 .fill(if th.glow { crate::theme::alpha(Color32::WHITE, 0.035) } else { gray(0x14) })
                 .stroke(egui::Stroke::new(1.0, border))
-                .inner_margin(Margin::same(if th.glow { 11 } else { 7 }))
+                .inner_margin(Margin { right: margin + room.min(110.0) as i8, ..Margin::same(margin) })
                 .corner_radius(th.input_radius),
         )
         .font(egui::TextStyle::Monospace);
     let left = max_h - (ui.cursor().top() - rest_top);
     let input_h = if panels { left.min(max_h * 0.5) } else { left }.clamp(36.0, 180.0);
-    boxed(ui, "input", |ui| {
-        egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(input_h).min_scrolled_height(input_h).show(ui, |ui| {
+    let shown = boxed(ui, "input", |ui| {
+        let scroll = egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(input_h).min_scrolled_height(input_h).show(ui, |ui| {
             let out = edit.show(ui);
             let rows = out.galley.rows.len();
             let edge = out.cursor_range.map_or((true, true), |r| {
@@ -696,8 +706,26 @@ fn body(
                 (row == 0, row + 1 >= rows)
             });
             ui.data_mut(|d| d.insert_temp(edge_id, edge));
+            out.response.rect
         });
+        // The box itself, as far as it is in view.
+        scroll.inner.intersect(scroll.inner_rect)
     });
+    if let Some((galley, size)) = model {
+        let chip = egui::Rect::from_min_size(egui::pos2(shown.right() - size.x - margin as f32 / 2.0 - 2.0, shown.bottom() - size.y - (shown.height().min(36.0) - size.y) / 2.0), size);
+        let resp = ui.interact(chip, input_id.with("model_chip"), Sense::click());
+        let open = inp.model_picker;
+        let fill = if resp.hovered() || open { crate::theme::alpha(Color32::WHITE, 0.10) } else { crate::theme::alpha(Color32::WHITE, 0.04) };
+        ui.painter().rect_filled(chip, crate::theme::round(5), fill);
+        let color = if resp.hovered() || open { Color32::WHITE } else { dim() };
+        ui.painter().galley(chip.min + vec2(7.0, 3.0), galley, color);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Model for this pane").clicked() {
+            inp.model_picker = !open;
+            inp.help = false;
+            inp.tasks_panel = false;
+            *focus_request = true;
+        }
+    }
     let bottom = ui.min_rect().bottom();
     remember_height(ui, rest_id, bottom - rest_top);
     remember_height(ui, tail_id, bottom - tail_top);
