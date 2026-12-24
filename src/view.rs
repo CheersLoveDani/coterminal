@@ -1391,17 +1391,23 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
             return picture(ui);
         }
         let mut close = false;
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if step_button(ui, false, index > 0) {
-                    step -= 1;
-                }
+        // One frame for the whole set, the picture centred in it: the arrows stay put while
+        // stepping, and a small picture is not pushed to one side.
+        let frame = room.max(Vec2::splat(200.0));
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if step_button(ui, false, index > 0) {
+                step -= 1;
+            }
+            ui.allocate_ui_with_layout(frame, egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                ui.set_min_size(frame);
                 close = picture(ui);
-                if step_button(ui, true, index + 1 < count) {
-                    step += 1;
-                }
             });
+            if step_button(ui, true, index + 1 < count) {
+                step += 1;
+            }
+        });
+        ui.vertical_centered(|ui| {
             ui.label(RichText::new(format!("{} of {count}  ·  ← → to step, Esc to close", index + 1)).small().color(dim()));
         });
         close
