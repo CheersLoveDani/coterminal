@@ -806,7 +806,9 @@ impl App {
             limits: Vec::new(),
             limits_at: None,
             launch,
-            last_model: cfg.last_model,
+            // Model names Claude Code lists have no spaces; one typed by hand ("opus 5.6") is
+            // turned into an id that does not exist, and every new pane would fail with it.
+            last_model: Some(cfg.last_model).filter(|m| !m.trim().contains(char::is_whitespace)).unwrap_or_default(),
             theme,
             flash_taskbar: cfg.flash_taskbar,
             highlight_attention: cfg.highlight_attention,

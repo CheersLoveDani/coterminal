@@ -618,6 +618,9 @@ impl Session {
                 self.ask_context();
                 if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                     let msg = v.get("result").and_then(Value::as_str).unwrap_or("error");
+                    if msg.contains("issue with the selected model") {
+                        self.model_rejected = true;
+                    }
                     self.entries.push(Entry::Error(msg.to_string()));
                 }
                 self.entries.push(Entry::Done {
