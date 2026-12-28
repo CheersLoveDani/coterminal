@@ -309,6 +309,10 @@ struct Pane {
     attachments: Vec<(Img, &'static str)>,
     md: CommonMarkCache,
     saved_id: Option<String>,
+    /// Folders added with /add-dir.
+    dirs: Vec<PathBuf>,
+    /// More arguments for the next start only.
+    once: Vec<String>,
     jump: Option<view::Jump>,
     heights: view::HeightCache,
     derived: Option<Derived>,
@@ -665,6 +669,12 @@ enum PaneAction {
     Split,
     /// Open a terminal in the tab's folder; with `carry_on`, the pane's conversation goes there too.
     Terminal { carry_on: bool },
+    /// Run a Claude Code command in a terminal.
+    TerminalCommand(String),
+    /// Carry on a copy of the conversation in a new pane.
+    Fork,
+    AddDir(PathBuf),
+    Settings,
 }
 
 enum LayoutCmd {
@@ -991,8 +1001,45 @@ impl App {
         write_state(json, wait);
     }
 
+    /// Start a pane's Claude again with the conversation it has.
+    fn restart_pane(&mut self, ti: usize, pi: usize, ctx: &egui::Context) {
+        let pane = &mut self.tabs[ti].panes[pi];
+        let resume = pane.session.as_ref().is_some_and(|s| s.has_prompts() || s.loading_history);
+        if let Some(id) = pane.session.as_ref().and_then(|s| s.session_id.clone()).filter(|_| resume) {
+            pane.saved_id = Some(id);
+        }
+        let (focused, focus_input) = (self.tabs[ti].focused, self.focus_input);
+        let was = std::mem::replace(&mut self.active, ti);
+        self.apply(pi, PaneAction::Start { resume }, ctx);
+        self.active = was;
+        self.tabs[ti].focused = focused;
+        self.focus_input = focus_input;
+    }
+
+    /// Someone signed in from pane `from`: start it again, and every Claude that was refused.
+    fn signed_in(&mut self, from: (usize, usize), can_switch: bool, ctx: &egui::Context) {
+        for ti in 0..self.tabs.len() {
+            for pi in 0..self.tabs[ti].panes.len() {
+                let pane = &mut self.tabs[ti].panes[pi];
+                let Some(s) = pane.session.as_ref().filter(|s| s.status != Status::Busy && (s.needs_login || (ti, pi) == from)) else { continue };
+                // What Claude never got to see goes back in the box.
+                if let Some(text) = s.last_prompt().filter(|_| s.needs_login && pane.inp.text.trim().is_empty()) {
+                    pane.inp.text = text;
+                }
+                if can_switch && s.has_prompts() {
+                    pane.once.push("--allow-account-switch".into());
+                }
+                self.restart_pane(ti, pi, ctx);
+                if let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
+                    s.info("Signed in to Claude.".into());
+                }
+            }
+        }
+    }
+
     fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool) {
         let mut animate = false;
+        let mut signed_in = None;
         crate::session::set_in_front(ctx.input(|i| i.raw.viewports.values().any(|v| v.focused != Some(false))));
         // What each window is waiting on, and whether a pane in it finished just now. Key 0 is the main window.
         let mut windows: Vec<(u64, Attn, bool)> = vec![(0, Attn::None, false)];
@@ -1006,6 +1053,9 @@ impl App {
                 let before = s.session_id.clone();
                 let was_unseen = s.unseen;
                 s.poll();
+                if let Some(can_switch) = s.signed_in.take() {
+                    signed_in = Some(((ti, pi), can_switch));
+                }
                 finished |= s.unseen && !was_unseen;
                 animate |= !s.pending.is_empty() || (theme::cur().glow && (shown == Some(ti) || tab.cfg.detached) && s.status == Status::Busy);
                 if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
@@ -1021,6 +1071,9 @@ impl App {
                 Some(w) => *w = (key, w.1.max(level), w.2 || finished),
                 None => windows.push((key, level, finished)),
             }
+        }
+        if let Some((from, can_switch)) = signed_in {
+            self.signed_in(from, can_switch, ctx);
         }
         self.signal_taskbar(ctx, &windows);
         if animate && !minimized && (self.highlight_attention || theme::cur().glow) {
@@ -3142,7 +3195,57 @@ impl App {
                 tab.focused = i;
                 self.focus_input = true;
             }
+            PaneAction::TerminalCommand(command) => {
+                let line: Vec<String> = ["claude".to_string(), format!("/{command}")].into();
+                let opened = crate::os::terminal(&tab.cfg.cwd, &line);
+                if let Some(s) = tab.panes[i].session.as_mut() {
+                    s.info(match opened {
+                        Ok(()) if command.starts_with("plugin") => "Opened /plugin in a terminal. Afterwards, /reload-plugins picks up the changes here.".into(),
+                        Ok(()) => format!("Opened /{command} in a terminal."),
+                        Err(e) => format!("Could not open a terminal: {e}"),
+                    });
+                }
+            }
+            PaneAction::Fork => {
+                let Some(id) = tab.panes[i].session.as_ref().and_then(|s| s.session_id.clone()) else { return };
+                let dirs = tab.panes[i].dirs.clone();
+                let wide = self.pane_rects.iter().find(|(p, _)| *p == i).is_none_or(|(_, r)| r.width() >= r.height() * 1.15);
+                if !tab.split_pane(i, wide) {
+                    if let Some(s) = tab.panes[i].session.as_mut() {
+                        s.info("This tab has no room for another pane.".into());
+                    }
+                    return;
+                }
+                let new = tab.focused;
+                let pane = &mut tab.panes[new];
+                pane.saved_id = Some(id);
+                pane.dirs = dirs;
+                pane.once = vec!["--fork-session".into()];
+                self.apply(new, PaneAction::Start { resume: true }, ctx);
+                // It gets an id of its own with its first message; until then there is nothing to come back to.
+                let pane = &mut self.tabs[self.active].panes[new];
+                pane.saved_id = None;
+                if let Some(s) = pane.session.as_mut() {
+                    s.session_id = None;
+                }
+            }
+            PaneAction::AddDir(dir) => {
+                let said = format!("Claude can now work in {} too.", dir.display());
+                if !tab.panes[i].dirs.contains(&dir) {
+                    tab.panes[i].dirs.push(dir);
+                }
+                let ti = self.active;
+                self.restart_pane(ti, i, ctx);
+                if let Some(s) = self.tabs[ti].panes[i].session.as_mut() {
+                    s.info(said);
+                }
+            }
+            PaneAction::Settings => {
+                self.prefs_open = true;
+                self.prefs_owner = if tab.cfg.detached { tab.cfg.id } else { 0 };
+            }
             PaneAction::ResumeId(id) => {
+                tab.panes[i].dirs.clear();
                 tab.panes[i].saved_id = Some(id);
                 self.apply(i, PaneAction::Start { resume: true }, ctx);
             }
@@ -3153,6 +3256,11 @@ impl App {
                     ("CLAUDE_TAB".to_string(), format!("{}-{}", self.active + 1, tab.cfg.name.replace(' ', ""))),
                     ("CLAUDE_INSTANCE".to_string(), pane_label(i)),
                 ];
+                let mut args = args;
+                args.append(&mut pane.once);
+                for dir in &pane.dirs {
+                    args.extend(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                }
                 let mut session = Session::spawn(&tab.cfg.cwd, id.as_deref(), &args, &env, ctx);
                 if let Some(text) = pane.inp.pending_send.take() {
                     session.send(text, std::mem::take(&mut pane.attachments));
@@ -3186,6 +3294,7 @@ impl App {
                     }
                     s.kill();
                 }
+                pane.dirs.clear();
                 pane.popup = None;
                 pane.inp.model_picker = false;
                 pane.inp.help = false;
@@ -3583,6 +3692,14 @@ impl App {
             (above, pane.heights.take_shift())
         });
         self.transcript_rects.push(transcript.inner_rect);
+        let pressed = match view::take_entry_action(ui.ctx()) {
+            Some(view::EntryAction::SignIn) => {
+                session.sign_in();
+                None
+            }
+            Some(view::EntryAction::Terminal(command)) => Some(PaneAction::TerminalCommand(command)),
+            None => None,
+        };
         let at_bottom = pane.follow.on;
         pane.heights.at_bottom = at_bottom;
         view::jump_to_latest(&mut ui, transcript.inner_rect, &mut pane.follow);
@@ -3644,7 +3761,11 @@ impl App {
             Some(FooterAction::Resume) => Some(PaneAction::Start { resume: true }),
             Some(FooterAction::ResumeId(id)) => Some(PaneAction::ResumeId(id)),
             Some(FooterAction::Stop) => Some(PaneAction::Stop),
-            None => overlay.or(header_action),
+            Some(FooterAction::Fork) => Some(PaneAction::Fork),
+            Some(FooterAction::AddDir(dir)) => Some(PaneAction::AddDir(dir)),
+            Some(FooterAction::Terminal(command)) => Some(PaneAction::TerminalCommand(command)),
+            Some(FooterAction::Settings) => Some(PaneAction::Settings),
+            None => pressed.or(overlay).or(header_action),
         }
     }
 }

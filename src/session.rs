@@ -75,6 +75,10 @@ pub enum Entry {
     Bash { command: String, output: String },
     Info(String),
     Error(String),
+    /// Claude is signed out: shown with a button to sign in.
+    SignIn,
+    /// A command that only works in a terminal: shown with a button to run it in one.
+    TerminalOnly(String),
     Done { duration_ms: u64, cost: f64, turns: u64 },
 }
 
@@ -174,6 +178,22 @@ pub struct PermissionRequest {
     pub input: Value,
     pub suggestions: Value,
     pub tool_use_id: Option<String>,
+    /// Set when an MCP server is asking, not Claude: its request.
+    pub elicit: Option<Value>,
+}
+
+/// `claude auth login`, waiting for the user to sign in in the browser.
+struct Login {
+    child: Child,
+    /// Tells this attempt from one given up on.
+    id: u64,
+}
+
+/// An MCP server the user is signing in to in the browser.
+struct McpLogin {
+    server: String,
+    since: Instant,
+    asked: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +209,10 @@ enum Incoming {
     Stderr(String),
     Bash(String, String),
     History(History),
+    Entry(Entry),
+    LoginPage(u64, String),
+    /// Signing in is over: what was printed, and whether conversations can change account.
+    LoginEnded(u64, String, bool),
     Exited,
 }
 
@@ -224,6 +248,17 @@ pub struct Session {
     pub model_picked: bool,
     /// Claude Code said it does not know a model it was asked to use.
     pub model_rejected: bool,
+    /// Claude Code refused to work until the user signs in.
+    pub needs_login: bool,
+    /// Set when signing in from this pane worked, for the app to take: whether conversations can change account.
+    pub signed_in: Option<bool>,
+    login: Option<Login>,
+    login_count: u64,
+    mcp_login: Option<McpLogin>,
+    /// The next MCP status is to be shown in the conversation.
+    mcp_show: bool,
+    pub output_styles: Vec<String>,
+    pub fast: bool,
     pub activity: Option<String>,
     pub remote_url: Option<String>,
     pub title: Option<String>,
@@ -298,6 +333,14 @@ impl Session {
             model_choice: None,
             model_picked: false,
             model_rejected: false,
+            needs_login: false,
+            signed_in: None,
+            login: None,
+            login_count: 0,
+            mcp_login: None,
+            mcp_show: false,
+            output_styles: Vec::new(),
+            fast: false,
             activity: None,
             remote_url: None,
             title: None,
@@ -421,6 +464,8 @@ impl Session {
                         self.entries.push(Entry::Error(format!(
                             "This version of Claude Code does not know the model {model}. It can still work when the model was picked elsewhere (on your phone, say), but some requests fail. Run `claude update` to get a version that knows it."
                         )));
+                    } else if crate::cli::needs_login(&line) {
+                        self.ask_to_sign_in();
                     } else if !line.trim().is_empty() {
                         self.entries.push(Entry::Error(line));
                     }
@@ -432,9 +477,20 @@ impl Session {
                     self.entries.push(Entry::Bash { command, output });
                 }
                 Incoming::History(lines) => self.apply_history(lines),
+                Incoming::Entry(entry) => self.entries.push(entry),
+                Incoming::LoginPage(id, url) => {
+                    if self.login.as_ref().is_some_and(|l| l.id == id) {
+                        self.entries.push(Entry::Text {
+                            text: format!("If the browser did not open, [open the sign-in page]({url}). If the page gives you a code, type `/login` and the code here."),
+                            files: Vec::new(),
+                        });
+                    }
+                }
+                Incoming::LoginEnded(id, said, can_switch) => self.login_ended(id, &said, can_switch),
                 Incoming::Exited => {}
             }
         }
+        self.watch_mcp_login();
         if self.status != Status::Exited {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(code)) = child.try_wait() {
@@ -464,6 +520,9 @@ impl Session {
             }
             return;
         };
+        if let Some(state) = v.get("fast_mode_state").and_then(Value::as_str) {
+            self.fast = state == "on";
+        }
         match v.get("type").and_then(Value::as_str) {
             Some("control_request") => return self.on_control_request(&v),
             Some("control_response") => return self.on_control_response(&v),
@@ -621,7 +680,11 @@ impl Session {
                     if msg.contains("issue with the selected model") {
                         self.model_rejected = true;
                     }
-                    self.entries.push(Entry::Error(msg.to_string()));
+                    if crate::cli::needs_login(msg) {
+                        self.ask_to_sign_in();
+                    } else {
+                        self.entries.push(Entry::Error(msg.to_string()));
+                    }
                 }
                 self.entries.push(Entry::Done {
                     duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
@@ -654,11 +717,21 @@ impl Session {
 
     fn on_assistant(&mut self, v: &Value, from_history: bool) {
         let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { return };
+        // Written by Claude Code itself, not by a model.
+        let synthetic = v.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>");
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     let t = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if !t.trim().is_empty() {
+                    let failed = v.get("error").is_some_and(|e| !e.is_null()) || v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+                    if synthetic && failed && crate::cli::needs_login(t) {
+                        // One from before has been dealt with, or this conversation would not be open.
+                        if !from_history {
+                            self.ask_to_sign_in();
+                        }
+                    } else if let Some(name) = crate::cli::terminal_only(t).filter(|_| synthetic) {
+                        self.entries.push(Entry::TerminalOnly(name.to_string()));
+                    } else if !t.trim().is_empty() {
                         let files = find_image_paths(t, &self.cwd)
                             .into_iter()
                             .filter_map(|p| {
@@ -904,6 +977,195 @@ impl Session {
         self.control_as(&format!("task-stop:{task_id}"), json!({"subtype": "stop_task", "task_id": task_id}));
     }
 
+    fn ask_to_sign_in(&mut self) {
+        // The same failure arrives as a reply and as the turn's result.
+        if !self.entries.iter().rev().take(3).any(|e| matches!(e, Entry::SignIn)) {
+            self.entries.push(Entry::SignIn);
+        }
+        self.needs_login = true;
+    }
+
+    /// The last thing the user sent, to try again.
+    pub fn last_prompt(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn has_prompts(&self) -> bool {
+        self.entries.iter().any(|e| matches!(e, Entry::User { .. }))
+    }
+
+    /// Sign in to Claude in the browser, starting over if that was under way already.
+    pub fn sign_in(&mut self) {
+        self.cancel_login();
+        let mut cmd = crate::cli::quiet("claude");
+        cmd.args(["auth", "login"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return self.entries.push(Entry::Error(format!("Could not start `claude auth login`: {e}"))),
+        };
+        close_with_app(&child);
+        let (stdout, stderr) = (child.stdout.take().expect("stdout piped"), child.stderr.take().expect("stderr piped"));
+        self.login_count += 1;
+        let id = self.login_count;
+        self.login = Some(Login { child, id });
+        self.entries.push(Entry::Info("Opening your browser to sign in…".into()));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let errors = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap_or_default());
+            let mut said = String::new();
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let line = crate::cli::plain(&line);
+                if line.trim().starts_with("https://") {
+                    let _ = tx.send(Incoming::LoginPage(id, line.trim().to_string()));
+                    ctx.request_repaint();
+                } else {
+                    said.push_str(&line);
+                    said.push('\n');
+                }
+            }
+            said.push_str(&crate::cli::plain(&errors.join().unwrap_or_default()));
+            let _ = tx.send(Incoming::LoginEnded(id, said, crate::cli::can_switch_account()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Hand over a code the sign-in page gave. False when no sign-in is under way.
+    pub fn sign_in_code(&mut self, code: &str) -> bool {
+        let Some(stdin) = self.login.as_mut().and_then(|l| l.child.stdin.as_mut()) else { return false };
+        stdin.write_all(format!("{code}\n").as_bytes()).and_then(|_| stdin.flush()).is_ok()
+    }
+
+    fn cancel_login(&mut self) {
+        if let Some(mut login) = self.login.take() {
+            #[cfg(unix)]
+            stop_group(login.child.id());
+            let _ = login.child.kill();
+            let _ = login.child.wait();
+        }
+    }
+
+    fn login_ended(&mut self, id: u64, said: &str, can_switch: bool) {
+        let Some(mut login) = self.login.take_if(|l| l.id == id) else { return };
+        let ok = login.child.wait().is_ok_and(|code| code.success());
+        #[cfg(unix)]
+        forget_group(login.child.id() as i32);
+        if ok {
+            self.signed_in = Some(can_switch);
+            self.entries.push(Entry::Info("Signed in.".into()));
+            return;
+        }
+        let why = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("Couldn't log in");
+        self.entries.push(Entry::Error(why.rsplit("prompted > ").next().unwrap_or(why).to_string()));
+        self.entries.push(Entry::SignIn);
+    }
+
+    /// Run `work` on its own thread and show what it returns.
+    pub fn show_later(&self, work: impl FnOnce() -> Entry + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Incoming::Entry(work()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The conversation as text, into a file in the folder or, without a name, the clipboard.
+    pub fn export(&mut self, file: &str) {
+        if !self.write_line(&json!({"type": "control_request", "request_id": format!("export:{file}"), "request": {"subtype": "export_conversation"}})) {
+            self.entries.push(Entry::Error("Claude is not running".into()));
+        }
+    }
+
+    fn exported(&mut self, file: &str, text: &str) {
+        if file.is_empty() {
+            self.ctx.copy_text(text.to_string());
+            return self.entries.push(Entry::Info("Conversation copied to the clipboard. /export <file> saves it instead.".into()));
+        }
+        let mut path = self.cwd.join(crate::paths::expand_home(file));
+        if path.extension().is_none() {
+            path.set_extension("txt");
+        }
+        let written = std::fs::File::create_new(&path).and_then(|mut f| f.write_all(text.as_bytes()));
+        self.entries.push(match written {
+            Ok(()) => Entry::Info(format!("Conversation saved to {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Entry::Error(format!("{} already exists", path.display())),
+            Err(e) => Entry::Error(format!("Could not save {}: {e}", path.display())),
+        });
+    }
+
+    /// Copy the `back`th reply from the end, counting from 1.
+    pub fn copy_reply(&mut self, back: usize) {
+        let reply = self.entries.iter().rev().filter_map(|e| match e {
+            Entry::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        let said = match reply.into_iter().nth(back.max(1) - 1) {
+            Some(text) => {
+                self.ctx.copy_text(text);
+                "Reply copied to the clipboard."
+            }
+            None => "There is no such reply to copy.",
+        };
+        self.entries.push(Entry::Info(said.into()));
+    }
+
+    pub fn set_fast(&mut self, on: bool) {
+        // Off unless the host allows it, which is what this setting does.
+        if on {
+            self.control(json!({"subtype": "apply_flag_settings", "settings": {"fastMode": true}}));
+        }
+        self.send(format!("/fast {}", if on { "on" } else { "off" }), Vec::new());
+    }
+
+    /// List the MCP servers in the conversation, as they are now.
+    pub fn show_mcp(&mut self) {
+        self.mcp_show = true;
+        if !self.write_line(&json!({"type": "control_request", "request_id": "mcp_status", "request": {"subtype": "mcp_status"}})) {
+            self.list_mcp();
+        }
+    }
+
+    fn list_mcp(&mut self) {
+        self.mcp_show = false;
+        let mut text = format!("{} MCP servers", self.mcp_servers.len());
+        for m in &self.mcp_servers {
+            let (mark, more) = match m.status.as_str() {
+                "connected" => ("✔", String::new()),
+                "needs-auth" => ("△", format!("  (/mcp auth {} signs in)", m.name)),
+                "failed" => ("✘", format!("  (/mcp reconnect {})", m.name)),
+                _ => ("…", String::new()),
+            };
+            text.push_str(&format!("\n  {mark} {}  {}{more}", m.name, m.status));
+        }
+        self.info(text);
+    }
+
+    pub fn mcp_auth(&mut self, server: &str) {
+        self.control_as(&format!("mcp-auth:{server}"), json!({"subtype": "mcp_authenticate", "serverName": server}));
+    }
+
+    /// Nothing says when signing in to an MCP server is done, so ask now and then.
+    fn watch_mcp_login(&mut self) {
+        const EVERY: Duration = Duration::from_secs(3);
+        let Some(login) = self.mcp_login.as_mut() else { return };
+        if login.since.elapsed() > Duration::from_secs(300) || self.status == Status::Exited {
+            self.mcp_login = None;
+            return;
+        }
+        if login.asked.elapsed() >= EVERY {
+            login.asked = Instant::now();
+            self.control_as("mcp_status", json!({"subtype": "mcp_status"}));
+        }
+        self.ctx.request_repaint_after(EVERY);
+    }
+
     pub fn mcp_reconnect(&mut self, server: &str) {
         self.control_as("mcp-change", json!({"subtype": "mcp_reconnect", "serverName": server}));
         self.control_as("mcp_status", json!({"subtype": "mcp_status"}));
@@ -926,6 +1188,17 @@ impl Session {
 
     pub fn answer_permission(&mut self, allow: bool, updated_input: Option<Value>, always: bool, message: &str) {
         let Some(req) = self.pending.pop_front() else { return };
+        if let Some(asked) = &req.elicit {
+            let reply = if allow { crate::cli::elicit_reply(asked, updated_input.as_ref().unwrap_or(&req.input)) } else { json!({"action": "decline"}) };
+            if let Some(url) = asked.get("url").and_then(Value::as_str).filter(|u| reply["action"] == "accept" && (u.starts_with("https://") || u.starts_with("http://"))) {
+                self.ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            self.write_line(&json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": req.request_id, "response": reply}
+            }));
+            return;
+        }
         let response = if allow {
             let mut r = json!({"behavior": "allow", "updatedInput": updated_input.unwrap_or(req.input)});
             if always && req.suggestions.is_array() {
@@ -1046,6 +1319,22 @@ impl Session {
                 input: req.get("input").cloned().unwrap_or(Value::Null),
                 suggestions: req.get("permission_suggestions").cloned().unwrap_or(Value::Null),
                 tool_use_id: req.get("tool_use_id").and_then(Value::as_str).map(str::to_string),
+                elicit: None,
+            });
+            self.unseen = true;
+            return;
+        }
+        if req.get("subtype").and_then(Value::as_str) == Some("elicitation") {
+            if self.pending.is_empty() {
+                self.waiting_since = Some(Instant::now());
+            }
+            self.pending.push_back(PermissionRequest {
+                request_id: id,
+                tool_name: "AskUserQuestion".into(),
+                input: crate::cli::elicit_questions(req),
+                suggestions: Value::Null,
+                tool_use_id: None,
+                elicit: Some(req.clone()),
             });
             self.unseen = true;
             return;
@@ -1081,6 +1370,25 @@ impl Session {
             }
             return;
         }
+        if let Some(file) = request_id.strip_prefix("export:") {
+            match r.pointer("/response/text").and_then(Value::as_str) {
+                Some(text) => self.exported(file, text),
+                None => self.entries.push(Entry::Error(format!("Could not export: {}", error.unwrap_or_else(|| "no answer".into())))),
+            }
+            return;
+        }
+        if let Some(server) = request_id.strip_prefix("mcp-auth:") {
+            match (error, r.pointer("/response/authUrl").and_then(Value::as_str)) {
+                (Some(e), _) => self.entries.push(Entry::Error(format!("Could not sign in to {server}: {e}"))),
+                (None, Some(url)) if url.starts_with("https://") || url.starts_with("http://") => {
+                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                    self.entries.push(Entry::Text { text: format!("Sign in to {server} in your browser. If it did not open, [open the page]({url})."), files: Vec::new() });
+                    self.mcp_login = Some(McpLogin { server: server.to_string(), since: Instant::now(), asked: Instant::now() });
+                }
+                _ => self.entries.push(Entry::Info(format!("{server} did not need a browser to sign in."))),
+            }
+            return;
+        }
         if request_id == "context" {
             let count = |key: &str| r.pointer(key).and_then(Value::as_u64);
             if let (Some(used), Some(max)) = (count("/response/totalTokens"), count("/response/maxTokens")) {
@@ -1101,6 +1409,14 @@ impl Session {
                         status: m.get("status").and_then(Value::as_str).unwrap_or_default().to_string(),
                     })
                     .collect();
+            }
+            let connected = |l: &McpLogin| self.mcp_servers.iter().any(|m| m.name == l.server && m.status == "connected");
+            if self.mcp_login.as_ref().is_some_and(connected) {
+                let server = self.mcp_login.take().map(|l| l.server).unwrap_or_default();
+                self.info(format!("Signed in to {server}."));
+            }
+            if self.mcp_show {
+                self.list_mcp();
             }
             return;
         }
@@ -1157,6 +1473,9 @@ impl Session {
                 })
                 .collect();
         }
+        if let Some(styles) = r.get("available_output_styles").and_then(Value::as_array) {
+            self.output_styles = styles.iter().filter_map(|s| s.as_str().map(str::to_string)).collect();
+        }
         if let Some(m) = r.get("current_permission_mode").and_then(Value::as_str) {
             self.permission_mode = m.to_string();
         }
@@ -1187,6 +1506,7 @@ impl Session {
     }
 
     pub fn kill(&mut self) {
+        self.cancel_login();
         self.stdin = None;
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
@@ -1203,6 +1523,79 @@ fn unknown_model(line: &str) -> Option<String> {
     let json = line.split_once("unrecognized_model]")?.1.trim();
     let v: Value = serde_json::from_str(json).ok()?;
     Some(v.get("model").and_then(Value::as_str).unwrap_or("asked for").to_string())
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    fn blank() -> Session {
+        let mut s = Session::blank(Path::new("."), None, &egui::Context::default());
+        s.status = Status::Idle;
+        s
+    }
+
+    #[test]
+    fn an_expired_sign_in_is_offered_once() {
+        let mut s = blank();
+        let why = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again";
+        s.entries.push(Entry::User { text: "carry on".into(), images: Vec::new() });
+        s.on_line(&json!({"type": "assistant", "error": "authentication_failed", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": why}]}}).to_string());
+        s.on_line(&json!({"type": "result", "is_error": true, "result": why}).to_string());
+        assert_eq!(s.entries.iter().filter(|e| matches!(e, Entry::SignIn)).count(), 1);
+        assert!(!s.entries.iter().any(|e| matches!(e, Entry::Text { .. } | Entry::Error(_))), "the raw text is not shown");
+        assert!(s.needs_login);
+        assert_eq!(s.last_prompt().as_deref(), Some("carry on"));
+        // A reply that only talks about it is a reply.
+        s.on_line(&json!({"type": "assistant", "message": {"model": "claude", "content": [{"type": "text", "text": "Run /login"}]}}).to_string());
+        assert!(matches!(s.entries.last(), Some(Entry::Text { .. })));
+    }
+
+    #[test]
+    fn a_command_for_the_terminal_gets_a_button() {
+        let mut s = blank();
+        s.on_line(&json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "/hooks isn't available in this environment."}]}}).to_string());
+        assert!(matches!(s.entries.last(), Some(Entry::TerminalOnly(n)) if n == "hooks"));
+    }
+
+    #[test]
+    fn an_mcp_servers_question_waits_for_an_answer() {
+        let mut s = blank();
+        s.on_line(&json!({"type": "control_request", "request_id": "1", "request": {"subtype": "elicitation", "mcp_server_name": "el", "message": "Sure?", "mode": "form", "requested_schema": {"type": "object", "properties": {}}}}).to_string());
+        assert_eq!(s.pending.len(), 1);
+        s.answer_question("Accept");
+        assert!(s.pending.is_empty());
+    }
+
+    /// Against the installed Claude Code; costs nothing, as no model is asked.
+    #[test]
+    #[ignore = "needs Claude Code"]
+    fn claude_code_answers_the_host_commands() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("coterminal-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::spawn(&dir, None, &["--no-session-persistence".into(), "--strict-mcp-config".into(), "--add-dir".into(), std::env::temp_dir().to_string_lossy().into_owned()], &[], &ctx);
+        s.export("talk");
+        s.show_mcp();
+        s.send("/hooks".into(), Vec::new());
+        let (saved, begun) = (dir.join("talk.txt"), Instant::now());
+        let done = |s: &Session| {
+            let said = |t: &str| s.entries.iter().any(|e| matches!(e, Entry::Info(i) if i.contains(t)));
+            saved.exists() && said("MCP servers") && s.entries.iter().any(|e| matches!(e, Entry::TerminalOnly(_))) && !s.output_styles.is_empty()
+        };
+        while !done(&s) && begun.elapsed() < Duration::from_secs(20) {
+            s.poll();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ok = done(&s);
+        s.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen: Vec<String> = s.entries.iter().map(|e| match e {
+            Entry::Info(t) | Entry::Error(t) | Entry::TerminalOnly(t) | Entry::Text { text: t, .. } | Entry::User { text: t, .. } => t.clone(),
+            _ => "-".into(),
+        }).collect();
+        assert!(ok, "no answer to one of them: {seen:?}, {} styles", s.output_styles.len());
+    }
 }
 
 #[cfg(test)]

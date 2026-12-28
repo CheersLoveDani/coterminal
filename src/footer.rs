@@ -7,13 +7,24 @@ use std::path::Path;
 
 
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
-const LOCAL_COMMANDS: [(&str, &str); 15] = [
+const LOCAL_COMMANDS: [(&str, &str); 26] = [
+    ("login", "Sign in to Claude, or change account"),
+    ("logout", "Sign out of Claude, in every pane"),
+    ("add-dir", "Let Claude work in another folder too"),
+    ("copy", "Copy Claude's last reply (/copy 2 for the one before)"),
+    ("diff", "Show what has changed since the last commit"),
+    ("export", "Copy the conversation, or save it to a file"),
+    ("fork", "Carry on a copy of this conversation in a new pane"),
+    ("memory", "Open a CLAUDE.md file"),
+    ("plan", "Plan mode: work out a plan before changing anything"),
+    ("release-notes", "What's new in Claude Code"),
+    ("theme", "Coterminal's themes and settings"),
     ("quit", "End this Claude (click the pane to start again)"),
     ("remote-control", "Toggle Remote Control (claude.ai / mobile)"),
     ("status", "Model, mode, folder, session and MCP servers"),
     ("mcp", "MCP servers and their connection state"),
     ("agents", "List the available subagents"),
-    ("permissions", "Cycle permission mode (Shift+Tab)"),
+    ("permissions", "Set or cycle the permission mode, or edit the rules"),
     ("clear", "Start a fresh conversation in this pane"),
     ("model", "Switch model (Alt+P)"),
     ("resume", "Restart this pane on its last session"),
@@ -26,7 +37,8 @@ const LOCAL_COMMANDS: [(&str, &str); 15] = [
 ];
 
 const COLOR_NAMES: [&str; 9] = ["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default"];
-const MCP_ACTIONS: [(&str, &str); 3] = [("reconnect", "Reconnect a server"), ("enable", "Turn a server on"), ("disable", "Turn a server off")];
+const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "auto"];
+const MCP_ACTIONS: [(&str, &str); 4] = [("auth", "Sign in to a server"), ("reconnect", "Reconnect a server"), ("enable", "Turn a server on"), ("disable", "Turn a server off")];
 
 #[derive(Default)]
 pub struct InputState {
@@ -66,6 +78,12 @@ pub enum FooterAction {
     Resume,
     ResumeId(String),
     Stop,
+    /// Carry on a copy of the conversation in a new pane.
+    Fork,
+    AddDir(std::path::PathBuf),
+    /// Run a Claude Code command in a terminal.
+    Terminal(String),
+    Settings,
 }
 
 pub fn mode_label(mode: &str) -> Option<(&'static str, Color32)> {
@@ -124,7 +142,8 @@ fn suggestions(inp: &mut InputState, session: &Session) -> Vec<Suggestion> {
         let mut out: Vec<Suggestion> = LOCAL_COMMANDS
             .iter()
             .map(|(n, d)| Suggestion::Command { name: n.to_string(), hint: String::new(), description: crate::os::label(d).into_owned() })
-            .chain(session.commands.iter().filter(|c| !LOCAL_COMMANDS.iter().any(|(n, _)| *n == c.name)).map(|c| {
+            .chain(crate::cli::TERMINAL_COMMANDS.iter().map(|(n, d)| Suggestion::Command { name: n.to_string(), hint: String::new(), description: d.to_string() }))
+            .chain(session.commands.iter().filter(|c| !crate::cli::TERMINAL_COMMANDS.iter().any(|(n, _)| *n == c.name)).filter(|c| !LOCAL_COMMANDS.iter().any(|(n, _)| *n == c.name)).map(|c| {
                 Suggestion::Command { name: c.name.clone(), hint: c.hint.clone(), description: c.description.clone() }
             }))
             .filter(|s| matches!(s, Suggestion::Command { name, .. } if name.to_lowercase().contains(&q)))
@@ -160,6 +179,11 @@ fn arg_suggestions(cmd: &str, rest: &str, session: &Session) -> Vec<Suggestion> 
     let mut out: Vec<Suggestion> = match cmd {
         "model" => session.models.iter().filter(|m| matches(&m.value, rest)).map(|m| arg(&m.value, &m.description)).collect(),
         "color" => COLOR_NAMES.iter().filter(|c| matches(c, rest)).map(|c| arg(c, "")).collect(),
+        "effort" => EFFORTS.iter().filter(|e| matches(e, rest)).map(|e| arg(e, "")).collect(),
+        "fast" => ["on", "off"].iter().filter(|e| matches(e, rest)).map(|e| arg(e, "")).collect(),
+        "output-style" => session.output_styles.iter().filter(|s| matches(s, rest)).map(|s| arg(s, "")).collect(),
+        "memory" => crate::cli::MEMORY_FILES.iter().filter(|(f, _)| matches(f, rest)).map(|(f, d)| arg(f, d)).collect(),
+        "permissions" => MODES.iter().filter(|m| matches(m, rest)).map(|m| arg(m, "")).chain(matches("rules", rest).then(|| arg("rules", "Allow and deny rules (opens a terminal)"))).collect(),
         "mcp" => match rest.split_once(char::is_whitespace) {
             None => MCP_ACTIONS.iter().filter(|(a, _)| matches(a, rest)).map(|(a, d)| arg(a, d)).collect(),
             Some((_, server)) => session
@@ -773,6 +797,72 @@ fn body(
             "clear" | "new" => action = Some(FooterAction::Clear),
             "resume" | "continue" if !arg.is_empty() => action = Some(FooterAction::ResumeId(arg.to_string())),
             "resume" | "continue" => open_resume_picker(inp, &session.cwd, ui.ctx()),
+            "login" if !arg.is_empty() => {
+                if !session.sign_in_code(arg) {
+                    session.info("No sign-in is waiting for a code. /login starts one.".into());
+                }
+            }
+            "login" => session.sign_in(),
+            "logout" => session.show_later(crate::cli::logout),
+            "copy" => session.copy_reply(arg.parse().unwrap_or(1)),
+            "diff" => {
+                let cwd = session.cwd.clone();
+                session.show_later(move || crate::cli::diff(&cwd));
+            }
+            "export" => session.export(arg),
+            "fork" | "branch" if session.has_prompts() => action = Some(FooterAction::Fork),
+            "fork" | "branch" => session.info("There is no conversation to copy yet.".into()),
+            "add-dir" => {
+                let dir = session.cwd.join(crate::paths::expand_home(arg.trim_matches('"')));
+                if arg.is_empty() {
+                    session.info("Usage: /add-dir <folder>".into());
+                } else if !dir.is_dir() {
+                    session.info(format!("{} is not a folder", dir.display()));
+                } else if session.status == Status::Busy {
+                    session.info("Wait for Claude to finish before adding a folder.".into());
+                } else {
+                    action = Some(FooterAction::AddDir(dir));
+                }
+            }
+            // Asks which by listing them.
+            "memory" | "effort" if arg.is_empty() => {
+                inp.text = format!("/{name} ");
+                move_cursor_to_end(ui, input_id, &inp.text);
+            }
+            "memory" => match crate::cli::memory_file(arg, &session.cwd) {
+                Some(path) => {
+                    let made = if path.exists() { Ok(()) } else { std::fs::File::create_new(&path).map(drop) };
+                    match made {
+                        Ok(()) => crate::os::reveal(&path, false),
+                        Err(e) => session.info(format!("Could not make {}: {e}", path.display())),
+                    }
+                }
+                None => session.info("Usage: /memory project|local|user".into()),
+            },
+            "plan" => {
+                session.set_permission_mode("plan");
+                if arg.is_empty() {
+                    session.info("Plan mode on. Shift+Tab changes it.".into());
+                } else {
+                    session.send(arg.to_string(), std::mem::take(attachments));
+                }
+            }
+            "fast" => {
+                let on = match arg {
+                    "on" => true,
+                    "off" => false,
+                    _ => !session.fast,
+                };
+                session.set_fast(on);
+            }
+            "release-notes" => ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md")),
+            "theme" => action = Some(FooterAction::Settings),
+            "permissions" if arg == "rules" => action = Some(FooterAction::Terminal("permissions".into())),
+            "permissions" if MODES.contains(&arg) => {
+                session.set_permission_mode(arg);
+                session.info(format!("Permission mode: {arg}"));
+            }
+            _ if crate::cli::TERMINAL_COMMANDS.iter().any(|(n, _)| *n == name) => action = Some(FooterAction::Terminal(rest.to_string())),
             "exit" | "quit" => action = Some(FooterAction::Stop),
             "rewind" => {
                 inp.rewind_picker = true;
@@ -784,10 +874,11 @@ fn body(
             "mcp" if !arg.is_empty() => {
                 let (op, server) = arg.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
                 match (op, server.is_empty()) {
+                    ("auth" | "login", false) => session.mcp_auth(server),
                     ("reconnect", false) => session.mcp_reconnect(server),
                     ("enable", false) => session.mcp_toggle(server, true),
                     ("disable", false) => session.mcp_toggle(server, false),
-                    _ => session.info("Usage: /mcp reconnect|enable|disable <server>".into()),
+                    _ => session.info("Usage: /mcp auth|reconnect|enable|disable <server>".into()),
                 }
             }
             "verbose" => inp.verbose = !inp.verbose,
@@ -808,14 +899,7 @@ fn body(
                 );
                 session.info(text);
             }
-            "mcp" => {
-                let mut text = format!("{} MCP servers", session.mcp_servers.len());
-                for m in &session.mcp_servers {
-                    let mark = if m.status == "connected" { "✔" } else { "…" };
-                    text.push_str(&format!("\n  {mark} {}  {}", m.name, m.status));
-                }
-                session.info(text);
-            }
+            "mcp" => session.show_mcp(),
             "agents" => {
                 let text = format!("Available agents\n  {}", session.agents.join("\n  "));
                 session.info(text);
@@ -1026,6 +1110,8 @@ fn help_panel(ui: &mut Ui) {
         ("/rewind", "pick any earlier prompt; ctrl+enter also restores files"),
         ("/btw <question>", "side question that doesn't interrupt Claude"),
         ("/tasks", "background tasks with live output"),
+        ("/login", "sign in to Claude, or change account"),
+        ("/fork", "carry on a copy of the conversation in a new pane"),
         ("Shift+Tab", "cycle permission mode"),
         ("Alt+P", "switch model"),
         ("Ctrl+O", "verbose tool output"),
@@ -1745,7 +1831,7 @@ mod tab_tests {
             {"question": "Which?", "header": "Pick", "multiSelect": true, "options": [{"label": "A"}, {"label": "B"}]},
             {"question": "Sure?", "header": "Check", "options": [{"label": "X"}, {"label": "Y"}]},
         ]});
-        session.pending.push_back(crate::session::PermissionRequest { request_id: "q".into(), tool_name: "AskUserQuestion".into(), input: questions, suggestions: Value::Null, tool_use_id: None });
+        session.pending.push_back(crate::session::PermissionRequest { request_id: "q".into(), tool_name: "AskUserQuestion".into(), input: questions, suggestions: Value::Null, tool_use_id: None, elicit: None });
         let (mut inp, mut attachments, mut md) = (InputState::default(), Vec::new(), CommonMarkCache::default());
         let mut focus = true;
         let mut seen = Vec::new();

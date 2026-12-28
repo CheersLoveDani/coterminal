@@ -261,6 +261,7 @@ fn last_reply(s: &Session) -> String {
         .find_map(|e| match e {
             Entry::Text { text, .. } => Some(plain(text)).filter(|t| !t.is_empty()),
             Entry::Error(text) => Some(plain(text)),
+            Entry::SignIn => Some("Signed out of Claude".into()),
             _ => None,
         })
         .unwrap_or_default()
@@ -853,7 +854,7 @@ mod tests {
         assert_eq!((c.kind, c.detail.as_str()), (Kind::Working, "Bash: cargo test"));
 
         // Waiting for an answer comes before everything else.
-        s.pending.push_back(PermissionRequest { request_id: "r".into(), tool_name: "Bash".into(), input: json!({"command": "rm old.txt"}), suggestions: serde_json::Value::Null, tool_use_id: None });
+        s.pending.push_back(PermissionRequest { request_id: "r".into(), tool_name: "Bash".into(), input: json!({"command": "rm old.txt"}), suggestions: serde_json::Value::Null, tool_use_id: None, elicit: None });
         let c = card_of(&s);
         assert_eq!((c.kind, c.status.as_str(), c.detail.as_str()), (Kind::NeedsYou, "asks permission", "Bash: rm old.txt"));
         assert_eq!(c.ask, Ask::Permission { request: "r".into(), always: false });

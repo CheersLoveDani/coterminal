@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod cli;
 mod crash;
 #[cfg(windows)]
 mod dwrite;

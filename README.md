@@ -89,6 +89,9 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 - Markdown, tables, code and diffs rendered properly. Images from tool results and pasted or dropped images show as thumbnails; click to enlarge.
 - Click a file path in a reply to open it in the built-in viewer at that line.
 - `/rewind` to any earlier prompt, `/btw` for side questions, `/tasks` for background tasks, `/mcp` to manage servers, `/model`, `/color`.
+- **`/login` signs in from a pane**: it opens your browser, then restarts the Claudes that were refused with their conversations intact. When a sign-in runs out, the pane shows a *Sign in* button. `/logout` signs out.
+- `/fork` carries on a copy of the conversation in a new pane, `/add-dir` lets Claude work in another folder, `/diff` shows uncommitted changes, `/copy` and `/export` take text out, `/memory` opens a `CLAUDE.md`, `/plan`, `/fast` and `/effort` work as in the terminal, and `/mcp auth <server>` signs in to an MCP server.
+- Commands that need a terminal (`/plugin`, `/hooks`, `/skills` and others) open in one.
 - Claude in Chrome is on, as in the terminal, when the Chrome extension is installed. Add `--no-chrome` to the Claude arguments in Settings to turn it off.
 - The **terminal button** in a pane's header opens a terminal in the tab's folder (Windows Terminal if you have it). From a pane with a conversation it can also *continue this conversation in a terminal*: it ends in the pane and carries on in the terminal with `claude --resume`. Right-click a tab → *Open a terminal here* does the first.
 - A pane's **×** closes it at once. The clock button next to it ends that Claude (it stays resumable) and brings up the new-or-resume list in the same pane.

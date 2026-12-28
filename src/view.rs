@@ -164,6 +164,8 @@ fn entry_signature(entry: &Entry) -> u64 {
         }
         Entry::Bash { output, .. } => output.len() as u64,
         Entry::Info(t) | Entry::Error(t) => t.len() as u64,
+        Entry::SignIn => 1,
+        Entry::TerminalOnly(t) => t.len() as u64,
         Entry::Done { .. } => 0,
     }
 }
@@ -748,6 +750,18 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         }
         Entry::Error(t) => {
             ui.label(RichText::new(t).color(red()).monospace().small());
+        }
+        Entry::SignIn => {
+            ui.label(RichText::new("You are signed out of Claude, or your sign-in has expired.").color(red()).small());
+            if ui.button("Sign in").on_hover_text("Opens your browser. Conversations carry on where they were.").clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with(ENTRY_ACTION), EntryAction::SignIn));
+            }
+        }
+        Entry::TerminalOnly(name) => {
+            ui.label(RichText::new(format!("/{name} only works in a terminal.")).color(dim()).small());
+            if ui.button(format!("Open /{name} in a terminal")).clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with(ENTRY_ACTION), EntryAction::Terminal(name.clone())));
+            }
         }
         Entry::Done { duration_ms, cost, turns } => {
             let secs = *duration_ms as f64 / 1000.0;
@@ -1425,6 +1439,21 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
     }
 }
 
+const ENTRY_ACTION: &str = "coterminal-entry-action";
+
+/// A button in the conversation that was pressed.
+#[derive(Clone, Default)]
+pub enum EntryAction {
+    #[default]
+    SignIn,
+    /// Run this Claude Code command in a terminal.
+    Terminal(String),
+}
+
+pub fn take_entry_action(ctx: &egui::Context) -> Option<EntryAction> {
+    ctx.data_mut(|d| d.remove_temp(egui::Id::NULL.with(ENTRY_ACTION)))
+}
+
 pub fn open_target(ctx: &egui::Context, target: &str) {
     match target.strip_prefix("file:///") {
         Some(_) => request_open_file(ctx, target),
@@ -1881,6 +1910,36 @@ fn prepared_ui(ui: &mut Ui, md: &mut CommonMarkCache, prepared: &Prepared) {
 #[cfg(test)]
 mod md_tests {
     use super::*;
+
+    #[test]
+    fn buttons_in_the_conversation_are_pressed() {
+        for (entry, want) in [(Entry::SignIn, "sign in"), (Entry::TerminalOnly("hooks".into()), "hooks")] {
+            let ctx = egui::Context::default();
+            let mut session = Session::blank(std::path::Path::new("."), None, &ctx);
+            session.entries.push(entry);
+            let (mut md, mut heights) = (CommonMarkCache::default(), HeightCache::default());
+            let mut pressed = None;
+            // Down the left edge, where the button is, whatever height it ends up at.
+            for step in 0..60 {
+                let pos = egui::pos2(20.0, step as f32 * 2.0);
+                for down in [true, false] {
+                    let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() }];
+                    let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        transcript(ui, &session, &mut md, &mut None, false, &mut None, &mut heights);
+                    });
+                    out.textures_delta.clear();
+                    pressed = pressed.or(take_entry_action(&ctx));
+                }
+            }
+            let got = match pressed {
+                Some(EntryAction::SignIn) => "sign in".to_string(),
+                Some(EntryAction::Terminal(name)) => name,
+                None => "nothing".into(),
+            };
+            assert_eq!(got, want);
+        }
+    }
 
     fn long_answer() -> String {
         let para = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ".repeat(4);
