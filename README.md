@@ -86,7 +86,7 @@ Sixteen themes. Each one sets its own palette, monospace font, tab style, corner
 
 ### Everything the original does
 
-- Markdown, tables, code and diffs rendered properly. Images from tool results and pasted or dropped images show as thumbnails; click to enlarge.
+- Markdown, tables, code and diffs rendered properly. Images from tool results and pasted or dropped images show as thumbnails; click to open the viewer. Zoom with the mouse wheel, `+` and `-`, drag to move around, `0` fits and `1` is actual size, and ← → step through the pictures in the same turn. You can also copy a picture or open it in your picture app.
 - Click a file path in a reply to open it in the built-in viewer at that line.
 - `/rewind` to any earlier prompt, `/btw` for side questions, `/tasks` for background tasks, `/mcp` to manage servers, `/model`, `/color`.
 - **`/login` signs in from a pane**: it opens your browser, then restarts the Claudes that were refused with their conversations intact. When a sign-in runs out, the pane shows a *Sign in* button. `/logout` signs out.

@@ -12,11 +12,25 @@ const THUMB: Vec2 = Vec2::new(432.0, 312.0);
 pub struct ImageRef {
     images: Vec<Img>,
     index: usize,
+    /// Points per pixel of the picture; `None` fits it to the window.
+    zoom: Option<f32>,
+    /// From the middle of the window to the middle of the picture.
+    pan: Vec2,
+    /// The zoom and pan on screen, on their way to the ones above.
+    shown: Option<(f32, Vec2)>,
+    opened: std::time::Instant,
+    /// A picture on its way to the clipboard.
+    copying: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
+    note: Option<(&'static str, std::time::Instant)>,
 }
 
 impl ImageRef {
     fn one(img: &Img) -> Self {
-        Self { images: vec![img.clone()], index: 0 }
+        Self::new(vec![img.clone()], 0)
+    }
+
+    fn new(images: Vec<Img>, index: usize) -> Self {
+        Self { images, index, zoom: None, pan: Vec2::ZERO, shown: None, opened: std::time::Instant::now(), copying: None, note: None }
     }
 }
 
@@ -34,7 +48,7 @@ fn gather_turn(opened: &mut ImageRef, entries: &[Entry]) {
         }
     }
     if let Some(index) = images.iter().position(|i| i.uri == uri) {
-        *opened = ImageRef { images, index };
+        *opened = ImageRef::new(images, index);
     }
 }
 
@@ -1366,17 +1380,34 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
     });
 }
 
-/// A tall button with a chevron, for stepping through pictures. `forward` points it right.
-fn step_button(ui: &mut Ui, forward: bool, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 72.0), if enabled { Sense::click() } else { Sense::hover() });
-    let color = if !enabled {
-        gray(0x3a)
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 6, gray(0x2a));
-        Color32::WHITE
-    } else {
-        gray(0xa0)
-    };
+/// A picture's own size, and its thumbnail if there is one.
+fn known(img: &Img) -> (Option<Vec2>, Option<egui::TextureId>) {
+    if let Some((full, thumb)) = THUMBS.lock().unwrap_or_else(|e| e.into_inner()).get(&img.uri) {
+        let small = match thumb {
+            Thumb::Ready(texture) => Some(texture.id()),
+            _ => None,
+        };
+        return (Some(*full).filter(|f| f.x > 0.0 && f.y > 0.0), small);
+    }
+    let size = image::ImageReader::new(std::io::Cursor::new(&img.bytes[..])).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    (size.filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| Vec2::new(w as f32, h as f32)), None)
+}
+
+const MOST_ZOOM: f32 = 16.0;
+const NOTE_SECS: f32 = 1.6;
+
+/// The zoom level after (or before) `now`, from the steps the buttons go through.
+fn zoom_step(now: f32, up: bool) -> f32 {
+    const STEPS: [f32; 15] = [0.05, 0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, MOST_ZOOM];
+    let next = if up { STEPS.into_iter().find(|s| *s > now * 1.01) } else { STEPS.into_iter().rfind(|s| *s < now * 0.99) };
+    next.unwrap_or(now)
+}
+
+/// A chevron for stepping through pictures, in `rect`. `forward` points it right.
+fn step_button(ui: &Ui, rect: egui::Rect, forward: bool, enabled: bool) -> bool {
+    let resp = ui.interact(rect, ui.id().with(("step", forward)), if enabled { Sense::click() } else { Sense::hover() });
+    let color = if !enabled { gray(0x3a) } else if resp.hovered() { Color32::WHITE } else { gray(0xb0) };
+    ui.painter().rect_filled(rect, 8, Color32::from_black_alpha(if enabled && resp.hovered() { 200 } else { 110 }));
     let (c, dx) = (rect.center(), if forward { 5.0 } else { -5.0 });
     let stroke = egui::Stroke::new(2.0, color);
     ui.painter().line_segment([c + egui::vec2(-dx, -10.0), c + egui::vec2(dx, 0.0)], stroke);
@@ -1385,45 +1416,182 @@ fn step_button(ui: &mut Ui, forward: bool, enabled: bool) -> bool {
     enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
 }
 
+fn bar_button(ui: &Ui, rect: egui::Rect, label: &str, tip: &str, on: bool) -> bool {
+    let resp = ui.interact(rect, ui.id().with(("bar", tip)), Sense::click());
+    if resp.hovered() || on {
+        ui.painter().rect_filled(rect, 6, crate::theme::alpha(Color32::WHITE, if resp.hovered() { 0.16 } else { 0.08 }));
+    }
+    let color = if resp.hovered() || on { Color32::WHITE } else { gray(0xc0) };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, crate::theme::ui_font(13.0), color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
+}
+
+/// The picture viewer, over the whole window. Everything has its place worked out from the window
+/// and the picture's own size, never from what was drawn last, so nothing moves while it loads.
 pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
+    use egui::{Key, Modifiers, Rect, pos2, vec2};
     let Some(open) = lightbox.as_mut() else { return };
     let count = open.images.len();
     let index = open.index.min(count - 1);
     let img = open.images[index].clone();
-    // Leave room for the arrows beside the picture and the counter under it.
-    let room = ctx.content_rect().size() * 0.9 - if count > 1 { Vec2::new(140.0, 70.0) } else { Vec2::splat(40.0) };
+    let screen = ctx.content_rect();
+    let id = egui::Id::unique("lightbox");
+    let area = egui::Area::new(id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).sense(Sense::hover()).fixed_pos(screen.min).constrain(false).fade_in(false);
+    let modal = egui::Modal::new(id).area(area).frame(Frame::NONE).backdrop_color(Color32::from_black_alpha(215));
     let mut step: isize = 0;
-    if count > 1 {
-        ctx.input_mut(|i| {
-            step += i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as isize + i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as isize;
-            step -= i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as isize + i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as isize;
-        });
-    }
-    let resp = egui::Modal::new(egui::Id::unique("lightbox")).show(ctx, |ui| {
-        let picture = |ui: &mut Ui| ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(room).sense(Sense::click())).clicked();
-        if count == 1 {
-            return picture(ui);
-        }
+    let resp = modal.show(ctx, |ui| {
+        ui.set_min_size(screen.size());
         let mut close = false;
-        // One frame for the whole set, the picture centred in it: the arrows stay put while
-        // stepping, and a small picture is not pushed to one side.
-        let frame = room.max(Vec2::splat(200.0));
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if step_button(ui, false, index > 0) {
+        let image = egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).show_loading_spinner(false);
+        let loaded = image.load_for_size(ctx, screen.size());
+        let (size, small) = known(&img);
+        let size = size.or(match &loaded {
+            Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture.size),
+            _ => None,
+        });
+        // Room for the arrows at the sides and the controls below.
+        let side = if count > 1 { 64.0 } else { 24.0 };
+        let view = Rect::from_min_max(screen.min + vec2(side, 24.0), screen.max - vec2(side, 64.0));
+        let fit = size.map_or(1.0, |s| (view.width() / s.x).min(view.height() / s.y).clamp(0.01, 1.0));
+        let middle = view.center();
+
+        let back = ui.interact(screen, ui.id().with("back"), Sense::click_and_drag());
+        let mut zoom_to: Option<(Option<f32>, egui::Pos2)> = None;
+        let now = open.zoom.unwrap_or(fit);
+        let pointer = back.hover_pos().unwrap_or(middle);
+        let (up, down, whole, own, turn) = ui.input_mut(|i| {
+            let mut key = |k: Key| i.consume_key(Modifiers::NONE, k);
+            let next = key(Key::ArrowRight) as isize + key(Key::ArrowDown) as isize;
+            let before = key(Key::ArrowLeft) as isize + key(Key::ArrowUp) as isize;
+            step += next - before;
+            let (down, whole, own) = (key(Key::Minus), key(Key::Num0), key(Key::Num1));
+            let up = key(Key::Equals) | key(Key::Plus) | i.consume_key(Modifiers::SHIFT, Key::Plus) | i.consume_key(Modifiers::SHIFT, Key::Equals);
+            (up, down, whole, own, i.zoom_delta() * (i.smooth_scroll_delta().y / 240.0).exp())
+        });
+        if back.contains_pointer() && turn != 1.0 {
+            zoom_to = Some((Some(now * turn), pointer));
+        }
+        if back.dragged() && open.zoom.is_some() {
+            open.pan += back.drag_delta();
+        }
+
+        // The controls, in a bar of fixed size.
+        let counter = if count > 1 { 74.0 } else { 0.0 };
+        let bar = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 32.0), vec2(counter + 344.0, 36.0));
+        let mut x = bar.left() + 4.0;
+        let mut place = |w: f32| {
+            let r = Rect::from_min_size(pos2(x, bar.top() + 4.0), vec2(w, 28.0));
+            x += w + 4.0;
+            r
+        };
+        let spot_counter = (count > 1).then(|| place(counter - 4.0));
+        let spots = [32.0, 56.0, 32.0, 40.0, 48.0, 52.0, 48.0].map(&mut place);
+
+        let shown_size = |zoom: f32| size.map(|s| s * zoom);
+        let picture = shown_size(open.shown.map_or(now, |s| s.0)).map(|s| Rect::from_center_size(middle + open.shown.map_or(open.pan, |s| s.1), s));
+        let on_picture = back.interact_pointer_pos().is_some_and(|p| picture.is_none_or(|r| r.contains(p)));
+        // The second half of a double-click on the thumbnail is not meant for the viewer.
+        let settled = open.opened.elapsed().as_secs_f32() > 0.35;
+        if settled && back.double_clicked() && on_picture {
+            zoom_to = Some((if open.zoom.is_some() { None } else { Some(if fit < 1.0 { 1.0 } else { 2.0 }) }, pointer));
+        } else if settled && back.clicked() && !on_picture && !bar.contains(pointer) {
+            close = true;
+        }
+
+        if up || down {
+            zoom_to = Some((Some(zoom_step(now, up)), middle));
+        }
+        if whole {
+            zoom_to = Some((None, middle));
+        }
+        if own {
+            zoom_to = Some((Some(1.0), middle));
+        }
+        if let Some((to, about)) = zoom_to.take() {
+            open.zoom_to(to, about - middle, fit);
+        }
+        open.settle(size, view.size(), fit, ui.input(|i| i.stable_dt), ui.style().animation_time > 0.0);
+        let (zoom, pan) = open.shown.unwrap_or((fit, Vec2::ZERO));
+        if (zoom, pan) != (open.zoom.unwrap_or(fit), open.pan) {
+            ctx.request_repaint();
+        }
+
+        // The thumbnail stands in until the picture itself is ready.
+        let rect = size.map(|s| Rect::from_center_size(middle + pan, s * zoom));
+        match (rect, &loaded) {
+            (Some(rect), Ok(egui::load::TexturePoll::Ready { .. })) => image.paint_at(ui, rect),
+            (_, Err(_)) => {
+                ui.painter().text(middle, egui::Align2::CENTER_CENTER, "This picture cannot be shown.", crate::theme::ui_font(14.0), gray(0xb0));
+            }
+            (Some(rect), _) if small.is_some() => {
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(small.unwrap_or_default(), egui::emath::GuiRounding::round_to_pixels(rect, ui.pixels_per_point()), whole, Color32::WHITE);
+            }
+            _ => egui::Spinner::new().paint_at(ui, Rect::from_center_size(middle, Vec2::splat(28.0))),
+        }
+        if back.hovered() {
+            let over = back.hover_pos().zip(rect).is_some_and(|(p, r)| r.contains(p));
+            if over && open.zoom.is_some() {
+                ctx.set_cursor_icon(if back.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+        }
+
+        if count > 1 {
+            let arrow = |x: f32| Rect::from_center_size(pos2(x, middle.y), vec2(40.0, 72.0));
+            if step_button(ui, arrow(screen.left() + 32.0), false, index > 0) {
                 step -= 1;
             }
-            ui.allocate_ui_with_layout(frame, egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                ui.set_min_size(frame);
-                close = picture(ui);
-            });
-            if step_button(ui, true, index + 1 < count) {
+            if step_button(ui, arrow(screen.right() - 32.0), true, index + 1 < count) {
                 step += 1;
             }
-        });
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(format!("{} of {count}  ·  ← → to step, Esc to close", index + 1)).small().color(dim()));
-        });
+        }
+
+        ui.interact(bar, ui.id().with("bar"), Sense::click_and_drag());
+        ui.painter().rect_filled(bar, 10, Color32::from_black_alpha(210));
+        ui.painter().rect_stroke(bar, 10, egui::Stroke::new(1.0, gray(0x3a)), egui::StrokeKind::Inside);
+        if let Some(r) = spot_counter {
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, format!("{} of {count}", index + 1), crate::theme::ui_font(12.5), dim());
+        }
+        let percent = format!("{:.0}%", open.zoom.unwrap_or(fit) * 100.0);
+        let mut pick = None;
+        if bar_button(ui, spots[0], "−", "Zoom out (−)", false) {
+            pick = Some(Some(zoom_step(now, false)));
+        }
+        if bar_button(ui, spots[1], &percent, "Actual size (1)", false) {
+            pick = Some(Some(1.0));
+        }
+        if bar_button(ui, spots[2], "+", "Zoom in (+, or the mouse wheel)", false) {
+            pick = Some(Some(zoom_step(now, true)));
+        }
+        if bar_button(ui, spots[3], "Fit", "Fit to the window (0, or double-click)", open.zoom.is_none()) {
+            pick = Some(None);
+        }
+        if let Some(to) = pick {
+            open.zoom_to(to, Vec2::ZERO, fit);
+            ctx.request_repaint();
+        }
+        if bar_button(ui, spots[4], "Copy", "Copy the picture", false) {
+            open.copy(&img, ctx);
+        }
+        if bar_button(ui, spots[5], "Open", "Open in your picture app", false) {
+            open.note = (!open_outside(&img)).then(|| ("Could not open it", std::time::Instant::now()));
+        }
+        if bar_button(ui, spots[6], "Close", "Close (Esc)", false) {
+            close = true;
+        }
+        open.take_copy(ctx);
+        if let Some((text, at)) = open.note {
+            let left = NOTE_SECS - at.elapsed().as_secs_f32();
+            if left > 0.0 {
+                let galley = ui.painter().layout_no_wrap(text.into(), crate::theme::ui_font(12.5), Color32::WHITE);
+                let spot = Rect::from_center_size(pos2(bar.center().x, bar.top() - 20.0), galley.size() + vec2(20.0, 8.0));
+                ui.painter().rect_filled(spot, 8, Color32::from_black_alpha(220));
+                ui.painter().galley(spot.min + vec2(10.0, 4.0), galley, Color32::WHITE);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(left));
+            } else {
+                open.note = None;
+            }
+        }
         close
     });
     let next = (index as isize + step).clamp(0, count as isize - 1) as usize;
@@ -1434,9 +1602,84 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
     }
     if closing {
         *lightbox = None;
-    } else {
+    } else if next != index {
         open.index = next;
+        (open.zoom, open.pan, open.shown) = (None, Vec2::ZERO, None);
+        ctx.request_repaint();
     }
+}
+
+impl ImageRef {
+    /// Zoom to `to`, keeping what is at `about` (from the middle of the view) where it is.
+    fn zoom_to(&mut self, to: Option<f32>, about: Vec2, fit: f32) {
+        let Some(to) = to else {
+            (self.zoom, self.pan) = (None, Vec2::ZERO);
+            return;
+        };
+        let now = self.zoom.unwrap_or(fit);
+        let to = to.clamp(fit.min(0.05), MOST_ZOOM);
+        self.pan = about - (about - self.pan) * (to / now);
+        self.zoom = Some(to);
+    }
+
+    /// Keep the picture in view, and move what is shown towards where it should be.
+    fn settle(&mut self, size: Option<Vec2>, view: Vec2, fit: f32, dt: f32, smooth: bool) {
+        let zoom = self.zoom.unwrap_or(fit);
+        if let Some(size) = size {
+            // A picture smaller than the view stays in the middle; a bigger one stops at its edges.
+            let spare = ((size * zoom - view) / 2.0).max(Vec2::ZERO);
+            self.pan = self.pan.clamp(-spare, spare);
+        }
+        let to = (zoom, self.pan);
+        self.shown = Some(match self.shown {
+            Some((z, p)) if smooth => {
+                let k = 1.0 - (-dt.min(0.1) * 24.0).exp();
+                let next = (z + (to.0 - z) * k, p + (to.1 - p) * k);
+                let near = (next.0 / to.0 - 1.0).abs() < 0.002 && (next.1 - to.1).length() < 0.5;
+                if near { to } else { next }
+            }
+            _ => to,
+        });
+    }
+
+    /// Decode the picture on another thread for the clipboard; `take_copy` puts it there.
+    fn copy(&mut self, img: &Img, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (bytes, ctx) = (img.bytes.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let made = image::load_from_memory(&bytes).ok().map(|full| {
+                let rgba = full.to_rgba8();
+                egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+            });
+            let _ = tx.send(made);
+            ctx.request_repaint();
+        });
+        self.copying = Some(rx);
+    }
+
+    fn take_copy(&mut self, ctx: &egui::Context) {
+        let Some(got) = self.copying.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.copying = None;
+        let said = match got {
+            Some(image) => {
+                ctx.copy_image(image);
+                "Copied"
+            }
+            None => "Could not copy it",
+        };
+        self.note = Some((said, std::time::Instant::now()));
+    }
+}
+
+/// Hand a picture to whatever app opens such files.
+fn open_outside(img: &Img) -> bool {
+    let name = img.uri.trim_start_matches("bytes://").replace(['/', '\\', ':'], "_");
+    let path = std::env::temp_dir().join(format!("coterminal-{name}"));
+    let written = std::fs::write(&path, &img.bytes[..]).is_ok();
+    if written {
+        crate::os::reveal(&path, false);
+    }
+    written
 }
 
 const ENTRY_ACTION: &str = "coterminal-entry-action";
@@ -1910,6 +2153,94 @@ fn prepared_ui(ui: &mut Ui, md: &mut CommonMarkCache, prepared: &Prepared) {
 #[cfg(test)]
 mod md_tests {
     use super::*;
+
+    fn png(w: u32, h: u32) -> Img {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(w, h, image::Rgb([70, 110, 60])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        Img::from_bytes(bytes.into_inner(), "png")
+    }
+
+    /// One frame of the viewer in a 1000x700 window: where the picture is, if it is drawn.
+    fn viewer_frame(ctx: &egui::Context, open: &mut Option<ImageRef>, time: f64, events: Vec<egui::Event>) -> Option<egui::Rect> {
+        fn pictures(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| pictures(s, out)),
+                egui::Shape::Rect(r) if r.brush.is_some() => out.push(r.rect),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { events, time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| lightbox_ui(ui.ctx(), open));
+        out.textures_delta.clear();
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|s| pictures(&s.shape, &mut found));
+        found.pop()
+    }
+
+    /// Zooming keeps what is under the mouse there, dragging stops at the edges, and keys work.
+    #[test]
+    fn pictures_zoom_and_pan() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let mut open = Some(ImageRef::new(vec![png(800, 400), png(100, 100)], 0));
+        let mut time = 0.0;
+        let mut run = |open: &mut Option<ImageRef>, events: Vec<egui::Event>| {
+            let (mut seen, mut drawn) = (None, 0);
+            for k in 0..1000 {
+                if drawn >= 40 {
+                    break;
+                }
+                time += 1.0 / 60.0;
+                let shown = viewer_frame(&ctx, open, time, if k == 0 { events.clone() } else { Vec::new() });
+                drawn += shown.is_some() as i32;
+                seen = shown.or(seen);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            seen.expect("the picture is drawn")
+        };
+        let key = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        let start = run(&mut open, Vec::new());
+        assert_eq!(start.size(), egui::vec2(800.0, 400.0));
+        let mouse = egui::pos2(300.0, 250.0);
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 240.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() };
+        let near = run(&mut open, vec![egui::Event::PointerMoved(mouse), wheel]);
+        assert!(near.width() > 1600.0, "zoomed in: {near:?}");
+        let at = |r: egui::Rect| (mouse.x - r.left()) / r.width();
+        assert!((at(near) - at(start)).abs() < 0.01, "the same spot is under the mouse: {} and {}", at(start), at(near));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(&mut open, vec![button(mouse, true)]);
+        let dragged = run(&mut open, vec![egui::Event::PointerMoved(mouse + egui::vec2(3000.0, 0.0))]);
+        assert!(dragged.left() > near.left() && dragged.left() <= 65.0, "it stops at the edge: {dragged:?}");
+        run(&mut open, vec![button(mouse, false)]);
+        assert_eq!(run(&mut open, key(egui::Key::Num0)), start, "0 fits it again");
+        assert_eq!(run(&mut open, key(egui::Key::ArrowRight)).size(), egui::vec2(100.0, 100.0));
+        let empty = egui::pos2(200.0, 100.0);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for pressed in [true, false] {
+            viewer_frame(&ctx, &mut open, 100.0, vec![egui::Event::PointerMoved(empty), button(empty, pressed)]);
+        }
+        assert!(open.is_none(), "a click beside it closes the viewer");
+    }
+
+    /// A picture is in its place from the first frame it is drawn, however it loads.
+    #[test]
+    fn an_opened_picture_does_not_move() {
+        for sizes in [vec![(900, 1400)], vec![(900, 1400), (120, 80)], vec![(300, 200)]] {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let mut open = Some(ImageRef::new(sizes.iter().map(|(w, h)| png(*w, *h)).collect(), 0));
+            let mut seen = Vec::new();
+            for k in 0..600 {
+                if seen.len() > 8 {
+                    break;
+                }
+                seen.extend(viewer_frame(&ctx, &mut open, k as f64 / 60.0, Vec::new()));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!seen.is_empty(), "{sizes:?} never showed");
+            assert!(seen.iter().all(|r| *r == seen[0]), "{sizes:?} moved: {seen:?}");
+        }
+    }
 
     #[test]
     fn buttons_in_the_conversation_are_pressed() {
