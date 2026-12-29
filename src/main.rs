@@ -9,6 +9,7 @@ mod feed;
 #[cfg(unix)]
 mod finder;
 mod fonts;
+mod gpu;
 mod footer;
 mod home;
 mod repo;
@@ -54,7 +55,7 @@ fn main() -> eframe::Result {
     shellenv::adopt();
     #[cfg(unix)]
     session::stop_children_on_signal();
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Coterminal")
             .with_inner_size([1600.0, 1000.0])
@@ -64,13 +65,18 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
+    gpu::configure(&mut options.wgpu_options);
     let state = config.clone();
     let ended = eframe::run_native(
         "Coterminal",
         options,
         Box::new(move |cc| {
             if let Some(gpu) = &cc.wgpu_render_state {
-                crash::survive_graphics_errors(&gpu.device, &state);
+                let card = gpu::describe(&gpu.adapter);
+                if cfg!(debug_assertions) {
+                    eprintln!("drawing with {card}");
+                }
+                crash::survive_graphics_errors(&gpu.device, card, &state);
             }
             egui_extras::install_image_loaders(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);

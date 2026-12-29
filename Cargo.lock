@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "coterminal"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "arboard",
  "base64",
@@ -781,6 +781,7 @@ dependencies = [
  "egui_extras",
  "image",
  "libc",
+ "pollster",
  "pulldown-cmark",
  "rfd",
  "serde",
