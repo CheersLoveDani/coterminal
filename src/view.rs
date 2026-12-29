@@ -125,6 +125,8 @@ fn guess_height(members: &[Entry], group: bool, width: f32) -> f32 {
 }
 
 thread_local! {
+    /// The frame `MEMO` was last cleared out on.
+    static SWEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEMO: std::cell::RefCell<std::collections::HashMap<(std::any::TypeId, u64), (std::rc::Rc<dyn std::any::Any>, u64)>> = Default::default();
 }
 
@@ -139,7 +141,9 @@ fn memo<T: 'static>(ctx: &egui::Context, key: impl std::hash::Hash, make: impl F
     let frame = ctx.cumulative_frame_nr();
     MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if memo.len() > 512 {
+        // Not on every call: with a few busy panes everything in it can be in use.
+        if memo.len() > 512 && frame.saturating_sub(SWEPT.get()) > 60 {
+            SWEPT.set(frame);
             memo.retain(|_, (_, used)| frame.saturating_sub(*used) < 300);
         }
         let slot = memo.entry(key).or_insert_with(|| (std::rc::Rc::new(make()), frame));
@@ -1405,7 +1409,7 @@ fn zoom_step(now: f32, up: bool) -> f32 {
 
 /// A chevron for stepping through pictures, in `rect`. `forward` points it right.
 fn step_button(ui: &Ui, rect: egui::Rect, forward: bool, enabled: bool) -> bool {
-    let resp = ui.interact(rect, ui.id().with(("step", forward)), if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(rect, ui.scope_id().with(("step", forward)), if enabled { Sense::click() } else { Sense::hover() });
     let color = if !enabled { gray(0x3a) } else if resp.hovered() { Color32::WHITE } else { gray(0xb0) };
     ui.painter().rect_filled(rect, 8, Color32::from_black_alpha(if enabled && resp.hovered() { 200 } else { 110 }));
     let (c, dx) = (rect.center(), if forward { 5.0 } else { -5.0 });
@@ -1417,7 +1421,7 @@ fn step_button(ui: &Ui, rect: egui::Rect, forward: bool, enabled: bool) -> bool 
 }
 
 fn bar_button(ui: &Ui, rect: egui::Rect, label: &str, tip: &str, on: bool) -> bool {
-    let resp = ui.interact(rect, ui.id().with(("bar", tip)), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(("bar", tip)), Sense::click());
     if resp.hovered() || on {
         ui.painter().rect_filled(rect, 6, crate::theme::alpha(Color32::WHITE, if resp.hovered() { 0.16 } else { 0.08 }));
     }
@@ -1455,7 +1459,7 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
         let fit = size.map_or(1.0, |s| (view.width() / s.x).min(view.height() / s.y).clamp(0.01, 1.0));
         let middle = view.center();
 
-        let back = ui.interact(screen, ui.id().with("back"), Sense::click_and_drag());
+        let back = ui.interact(screen, ui.scope_id().with("back"), Sense::click_and_drag());
         let mut zoom_to: Option<(Option<f32>, egui::Pos2)> = None;
         let now = open.zoom.unwrap_or(fit);
         let pointer = back.hover_pos().unwrap_or(middle);
@@ -1546,7 +1550,7 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
             }
         }
 
-        ui.interact(bar, ui.id().with("bar"), Sense::click_and_drag());
+        ui.interact(bar, ui.scope_id().with("bar"), Sense::click_and_drag());
         ui.painter().rect_filled(bar, 10, Color32::from_black_alpha(210));
         ui.painter().rect_stroke(bar, 10, egui::Stroke::new(1.0, gray(0x3a)), egui::StrokeKind::Inside);
         if let Some(r) = spot_counter {
@@ -2466,6 +2470,54 @@ mod md_tests {
     }
 
     /// How long frames take while a real conversation changes width:
+    /// Scrolling up through a real conversation and back, again and again: no pass should be slower
+    /// than the one before. `BENCH_SESSION=<id> cargo test --release scroll_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scroll_cost() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let session = crate::session::load_for_test(&std::env::var("BENCH_SESSION").unwrap(), &ctx);
+        let (mut md, mut heights, mut follow) = (CommonMarkCache::default(), HeightCache::default(), Follow::default());
+        let (mut time, screen) = (0.0, egui::vec2(900.0, 1000.0));
+        println!("{} entries, {} pictures", session.entries.len(), session.entries.iter().map(|e| entry_images(e).len()).sum::<usize>());
+        let mut frame = |heights: &mut HeightCache, wheel: f32| {
+            time += 1.0 / 60.0;
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(400.0, 500.0))];
+            if wheel != 0.0 {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, wheel), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() });
+            }
+            let input = egui::RawInput { events, time: Some(time), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
+            let started = std::time::Instant::now();
+            let mut out = ctx.run_ui(input, |ui| {
+                let area = egui::ScrollArea::vertical().max_height(screen.y).auto_shrink([false, false]);
+                follow_scroll(ui, &mut follow, area, |ui| {
+                    transcript(ui, &session, &mut md, &mut None, false, &mut None, heights);
+                    ((), heights.take_shift())
+                });
+            });
+            let ui_ms = started.elapsed().as_secs_f32() * 1000.0;
+            ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            out.textures_delta.clear();
+            (ui_ms, started.elapsed().as_secs_f32() * 1000.0)
+        };
+        let begun = std::time::Instant::now();
+        let mut n = 0;
+        while n < 3 || (heights.waiting > 0 && begun.elapsed().as_secs() < 25) {
+            frame(&mut heights, 0.0);
+            n += 1;
+        }
+        println!("measured in {n} frames, {:.1} s, {} left, {} rows", begun.elapsed().as_secs_f32(), heights.waiting, heights.layout.len());
+        for pass in 0..5 {
+            for (name, wheel) in [("up", 300.0), ("down", -300.0), ("still", 0.0)] {
+                let mut took: Vec<(f32, f32)> = (0..300).map(|_| frame(&mut heights, wheel)).collect();
+                took.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let textures = ctx.tex_manager().read().allocated().map(|(_, t)| t.bytes_used()).sum::<usize>() / 1_000_000;
+                println!("{pass} {name:<6} median {:>6.1} ms (ui {:>6.1})  p95 {:>6.1}  worst {:>6.1}   textures {textures} MB, memo {}", took[150].1, took[150].0, took[285].1, took[299].1, MEMO.with(|m| m.borrow().len()));
+            }
+        }
+    }
+
     /// `BENCH_SESSION=<id> cargo test --release resize_cost -- --ignored --nocapture`
     #[test]
     #[ignore]

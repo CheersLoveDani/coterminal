@@ -856,17 +856,55 @@ pub fn runner(painter: &egui::Painter, rect: egui::Rect, radius: u8, color: Colo
     // Constant speed, so big and small panes feel the same.
     let head = (time * 520.0).rem_euclid(total as f64) as f32;
     let tail = (total * 0.3).clamp(120.0, 700.0).min(total * 0.8);
-    // One continuous line, so corners are true curves with proper joins; sampled every
-    // pixel and a half, and coloured by how far along the tail each point is.
-    let steps = (tail / 1.5).ceil().max(2.0) as usize;
+    // One strip of triangles, coloured by how far along the tail each point is. egui's own coloured
+    // line has to find that out again for every corner it makes, by position, which took
+    // milliseconds a frame for each working pane.
+    let steps = (tail / 2.0).ceil().max(2.0) as usize;
     let points: Vec<egui::Pos2> = (0..=steps).map(|k| point(head - tail * (1.0 - k as f32 / steps as f32))).collect();
-    let fade: Vec<(egui::Pos2, f32)> = points.iter().enumerate().map(|(k, p)| (*p, k as f32 / steps as f32)).collect();
-    let stroke = egui::epaint::PathStroke::new_uv(2.0, move |_bounds, pos| {
-        // Nearest sample wins; samples are 1.5px apart so this is exact enough to be smooth.
-        let nearest = fade.iter().min_by(|a, b| a.0.distance_sq(pos).total_cmp(&b.0.distance_sq(pos))).map_or(1.0, |n| n.1);
-        alpha(color, nearest * nearest)
-    });
-    painter.add(egui::Shape::line(points, stroke));
+    // Two points wide, with a pixel at each edge to fade out over.
+    let feather = 1.0 / painter.ctx().pixels_per_point();
+    let (solid, edge) = (1.0 - feather / 2.0, 1.0 + feather / 2.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(4 * points.len());
+    mesh.reserve_triangles(6 * steps);
+    for (k, p) in points.iter().enumerate() {
+        let along = points[(k + 1).min(steps)] - points[k.saturating_sub(1)];
+        let side = along.normalized().rot90();
+        let done = k as f32 / steps as f32;
+        let color = alpha(color, done * done);
+        for (out, color) in [(-edge, Color32::TRANSPARENT), (-solid, color), (solid, color), (edge, Color32::TRANSPARENT)] {
+            mesh.colored_vertex(*p + side * out, color);
+        }
+        if k > 0 {
+            let (a, b) = (4 * (k as u32 - 1), 4 * k as u32);
+            for n in 0..3 {
+                mesh.add_triangle(a + n, a + n + 1, b + n);
+                mesh.add_triangle(a + n + 1, b + n + 1, b + n);
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    /// The line stays on the edge of the pane, bright at its head and gone at its tail.
+    #[test]
+    fn the_line_runs_along_the_edge() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(500.0, 300.0));
+        for (radius, time) in [(12, 1.3), (0, 2.9), (6, 0.2)] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| runner(ui.painter(), rect, radius, Color32::WHITE, time));
+            out.textures_delta.clear();
+            let mesh = out.shapes.iter().find_map(|s| if let egui::Shape::Mesh(m) = &s.shape { Some(m.clone()) } else { None }).expect("a line");
+            assert!(mesh.is_valid() && mesh.vertices.len() < 4000, "{} vertices", mesh.vertices.len());
+            assert!(mesh.vertices.iter().all(|v| rect.expand(2.0).contains(v.pos) && !rect.shrink(8.0).contains(v.pos)));
+            let light: Vec<u8> = mesh.vertices.iter().map(|v| v.color.a()).collect();
+            assert_eq!((light[1], light[light.len() - 2]), (0, 255));
+        }
+    }
 }
 
 /// Scales a corner radius designed for the roundest themes down to the current theme's.
